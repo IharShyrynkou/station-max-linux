@@ -387,7 +387,7 @@ func parseTVAppsStatus(out string, packages []string) (string, int, string) {
 	return "", 0, ""
 }
 
-func parseCombinedDeviceStatus(out string, packages []string) (activePkg string, state int, title string) {
+func parseCombinedDeviceStatus(out string, packages []string) (activePkg string, state int, title string, inForeground bool) {
 	parts := strings.Split(out, "---SESSION---")
 	actPart := parts[0]
 	sessionPart := ""
@@ -407,7 +407,7 @@ func parseCombinedDeviceStatus(out string, packages []string) (activePkg string,
 	// 2. Parse session metadata and playback state
 	sessionPkg, sessionState, sessionTitle := parseTVAppsStatus(sessionPart, packages)
 
-	// 3. Audio playback check
+	// 3. Audio playback check (populated from dumpsys audio)
 	audioOrder := ""
 	if audioIdx := strings.Index(sessionPart, "Audio playback (lastly played comes first)"); audioIdx != -1 {
 		audioOrder = sessionPart[audioIdx:]
@@ -435,26 +435,43 @@ func parseCombinedDeviceStatus(out string, packages []string) (activePkg string,
 	}
 
 	if yandexPlaying {
-		return "", 0, ""
+		return "", 0, "", false
+	}
+
+	// If a target app is in the foreground (mResumedActivity), prioritize it over
+	// stale background sessions/audio entries of other apps (e.g. Zona on screen while SmartTube is paused).
+	if resumedPkg != "" {
+		st := 2
+		ttl := ""
+		if topTVPkg == resumedPkg {
+			st = 3
+		}
+		if sessionPkg == resumedPkg {
+			if sessionState > 0 {
+				st = sessionState
+			}
+			ttl = sessionTitle
+		}
+		return resumedPkg, st, ttl, true
 	}
 
 	if topTVPkg != "" {
 		st := sessionState
-		if st == 0 {
+		if st == 0 || sessionPkg != topTVPkg {
 			st = 3 // Audio is actively playing
 		}
-		return topTVPkg, st, sessionTitle
-	}
-
-	if resumedPkg != "" {
-		return resumedPkg, 2, sessionTitle
+		ttl := ""
+		if sessionPkg == topTVPkg {
+			ttl = sessionTitle
+		}
+		return topTVPkg, st, ttl, false
 	}
 
 	if sessionPkg != "" && sessionState > 0 {
-		return sessionPkg, sessionState, sessionTitle
+		return sessionPkg, sessionState, sessionTitle, false
 	}
 
-	return "", 0, ""
+	return "", 0, "", false
 }
 
 func (c *smartTubeControl) getSmartTubePackage(ctx context.Context) string {
@@ -524,28 +541,44 @@ func (c *smartTubeControl) allTargetPackages() []string {
 	return pkgs
 }
 
+func (c *smartTubeControl) applyStatusLocked(bestPkg string, stateNum int, title string, inForeground bool) {
+	if bestPkg != "" {
+		if c.activePackage != bestPkg && title == "" {
+			c.mediaTitle = ""
+		}
+		c.activePackage = bestPkg
+		if isSmartTubePackage(bestPkg) {
+			c.detectedSTPkg = bestPkg
+		}
+	}
+	c.state = stateNum
+	if stateNum == 3 || (inForeground && stateNum == 2) {
+		c.lastPlaying = time.Now()
+	} else if stateNum == 2 && c.lastPlaying.IsZero() {
+		c.lastPlaying = time.Now()
+	}
+	if title != "" {
+		c.mediaTitle = title
+	}
+}
+
 func (c *smartTubeControl) checkDeviceStatus(ctx context.Context) {
 	checkCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	resp, err := c.callMediaDaemon(checkCtx, "get")
 	cancel()
 
+	var mdPkg, mdTitle string
+	var mdState int
+	var mdOK bool
 	if err == nil {
-		if pkg, stateNum, _, _, title, ok := parseMediaDaemonStatus(resp); ok && pkg != "" {
+		mdPkg, mdState, _, _, mdTitle, mdOK = parseMediaDaemonStatus(resp)
+		// Fast-path only when SmartTube is actively playing (state == 3).
+		// Otherwise check mResumedActivity too so foreground apps without a MediaSession
+		// (like Zona or LazyMedia) are not shadowed by a paused background SmartTube session.
+		if mdOK && isSmartTubePackage(mdPkg) && mdState == 3 {
 			c.mu.Lock()
 			c.lastCheck = time.Now()
-			c.activePackage = pkg
-			if isSmartTubePackage(pkg) {
-				c.detectedSTPkg = pkg
-			}
-			c.state = stateNum
-			if stateNum == 3 {
-				c.lastPlaying = time.Now()
-			} else if stateNum == 2 && c.lastPlaying.IsZero() {
-				c.lastPlaying = time.Now()
-			}
-			if title != "" {
-				c.mediaTitle = title
-			}
+			c.applyStatusLocked(mdPkg, mdState, mdTitle, false)
 			c.mu.Unlock()
 			return
 		}
@@ -556,33 +589,26 @@ func (c *smartTubeControl) checkDeviceStatus(ctx context.Context) {
 	checkCtx2, cancel2 := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel2()
 
-	cmd := "dumpsys activity activities | grep mResumedActivity; echo '---SESSION---'; dumpsys media_session"
+	cmd := "dumpsys activity activities | grep mResumedActivity; echo '---SESSION---'; dumpsys media_session; dumpsys audio | grep -A 30 'Audio playback'"
 	out, err := c.runADB(checkCtx2, cmd)
 	c.mu.Lock()
 	c.lastCheck = time.Now()
 	if err != nil {
+		if mdOK && mdPkg != "" {
+			c.applyStatusLocked(mdPkg, mdState, mdTitle, false)
+		}
 		c.mu.Unlock()
 		return
 	}
 
 	packages := c.allTargetPackages()
-	bestPkg, stateNum, title := parseCombinedDeviceStatus(out, packages)
+	bestPkg, stateNum, title, inForeground := parseCombinedDeviceStatus(out, packages)
+	if bestPkg == "" && mdOK && mdPkg != "" {
+		bestPkg, stateNum, title = mdPkg, mdState, mdTitle
+		inForeground = false
+	}
 
-	if bestPkg != "" {
-		c.activePackage = bestPkg
-		if isSmartTubePackage(bestPkg) {
-			c.detectedSTPkg = bestPkg
-		}
-	}
-	c.state = stateNum
-	if stateNum == 3 {
-		c.lastPlaying = time.Now()
-	} else if stateNum == 2 && c.lastPlaying.IsZero() {
-		c.lastPlaying = time.Now()
-	}
-	if title != "" {
-		c.mediaTitle = title
-	}
+	c.applyStatusLocked(bestPkg, stateNum, title, inForeground)
 	c.mu.Unlock()
 }
 
@@ -781,6 +807,40 @@ func (c *smartTubeControl) Active(ctx context.Context) bool {
 	return false
 }
 
+const dismissDialogsCmd = "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1"
+
+// sendZonaIdempotentKey dismisses any Alice overlay and sends an explicit idempotent
+// media key (127 pause / 126 play), retrying once after focus settles on Zona's Compose player.
+func (c *smartTubeControl) sendZonaIdempotentKey(ctx context.Context, cmdStr string) error {
+	_, err := c.runADB(ctx, dismissDialogsCmd+"; "+cmdStr)
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.runADB(bgCtx, dismissDialogsCmd+"; "+cmdStr)
+	}()
+	return err
+}
+
+func (c *smartTubeControl) dispatchDelayedSeek(activePkg, cmdStr string) {
+	if activePkg == c.cfg.ZonaPackage {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, _ = c.runADB(bgCtx, dismissDialogsCmd)
+			time.Sleep(350 * time.Millisecond)
+			_, _ = c.runADB(bgCtx, cmdStr)
+		}()
+		return
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = c.runADB(bgCtx, cmdStr)
+	}()
+}
+
 func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -808,12 +868,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 		}
 
 		if activePkg == c.cfg.ZonaPackage {
-			go func() {
-				time.Sleep(300 * time.Millisecond)
-				bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = c.runADB(bgCtx, "input keyevent 85")
-			}()
+			err = c.sendZonaIdempotentKey(ctx, "input keyevent 127")
 		} else {
 			// Immediate pause keyevent
 			_, err = c.runADB(ctx, "input keyevent 127")
@@ -841,12 +896,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 		}
 
 		if activePkg == c.cfg.ZonaPackage {
-			go func() {
-				time.Sleep(300 * time.Millisecond)
-				bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = c.runADB(bgCtx, "input keyevent 85")
-			}()
+			err = c.sendZonaIdempotentKey(ctx, "input keyevent 126")
 		} else {
 			// Immediate play keyevent
 			_, err = c.runADB(ctx, "input keyevent 126")
@@ -969,12 +1019,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 		}
 
 		answer = ""
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_, _ = c.runADB(bgCtx, cmdStr)
-		}()
+		c.dispatchDelayedSeek(activePkg, cmdStr)
 
 	case strings.HasPrefix(action, "seek:rewind:"):
 		secStr := strings.TrimPrefix(action, "seek:rewind:")
@@ -1013,12 +1058,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 		}
 
 		answer = ""
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_, _ = c.runADB(bgCtx, cmdStr)
-		}()
+		c.dispatchDelayedSeek(activePkg, cmdStr)
 
 	case strings.HasPrefix(action, "seek:to:"):
 		secStr := strings.TrimPrefix(action, "seek:to:")
@@ -1074,12 +1114,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 				keys = append(keys, "22")
 			}
 			cmdStr := fmt.Sprintf("input keyevent %s", strings.Join(keys, " "))
-			go func() {
-				time.Sleep(300 * time.Millisecond)
-				bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_, _ = c.runADB(bgCtx, cmdStr)
-			}()
+			c.dispatchDelayedSeek(activePkg, cmdStr)
 		}
 		answer = ""
 
@@ -1121,6 +1156,7 @@ func (c *smartTubeControl) ControlMedia(ctx context.Context, action string) (str
 func (c *smartTubeControl) PauseBackground() {
 	c.mu.Lock()
 	wasPlaying := c.state == 3
+	activePkg := c.activePackage
 	if wasPlaying {
 		c.state = 2
 	}
@@ -1130,6 +1166,11 @@ func (c *smartTubeControl) PauseBackground() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 			defer cancel()
+			if isSmartTubePackage(activePkg) {
+				if _, err := c.callMediaDaemon(ctx, "pause"); err == nil {
+					return
+				}
+			}
 			_, _ = c.runADB(ctx, "input keyevent 127")
 		}()
 	}

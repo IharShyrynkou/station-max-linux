@@ -27,9 +27,11 @@ type progressConfig struct {
 }
 
 type config struct {
-	AirPlay            airPlayConfig        `json:"airplay"`
-	SmartTube          smartTubeConfig      `json:"smarttube"`
-	DialogueContext    dialogue.Config      `json:"dialogue_context"`
+	AirPlay            airPlayConfig           `json:"airplay"`
+	SmartTube          smartTubeConfig         `json:"smarttube"`
+	FkCensor           bridge.FkCensorConfig   `json:"fkcensor"`
+	SoundCloud         bridge.SoundCloudConfig `json:"soundcloud"`
+	DialogueContext    dialogue.Config       `json:"dialogue_context"`
 	LocalProgress      progressConfig       `json:"local_progress"`
 	AssistantTools     assistant.Config     `json:"assistant_tools"`
 	ConversationLog    journal.Config       `json:"conversation_log"`
@@ -217,10 +219,21 @@ func parseConfigWithDir(raw []byte, dir string, modelOptional bool) (config, err
 		"QUASAR_ASSISTANT_LLM_BASE_URL": &cfg.AssistantBaseURL,
 		"QUASAR_ASSISTANT_LLM_MODEL":    &cfg.AssistantModel,
 		"QUASAR_ASSISTANT_LLM_API":      &cfg.AssistantAPI,
+		"QUASAR_FKCENSOR_LIST_URL":      &cfg.FkCensor.ListURL,
+		"QUASAR_FKCENSOR_BASE_URL":      &cfg.FkCensor.BaseURL,
+		"QUASAR_SOUNDCLOUD_CLIENT_ID":   &cfg.SoundCloud.ClientID,
 	} {
 		if value, ok := os.LookupEnv(name); ok {
 			*target = value
 		}
+	}
+	if value, ok := os.LookupEnv("QUASAR_FKCENSOR_DISABLED"); ok {
+		low := strings.ToLower(strings.TrimSpace(value))
+		cfg.FkCensor.Disabled = low == "1" || low == "true" || low == "yes" || low == "on"
+	}
+	if value, ok := os.LookupEnv("QUASAR_SOUNDCLOUD_DISABLED"); ok {
+		low := strings.ToLower(strings.TrimSpace(value))
+		cfg.SoundCloud.Disabled = low == "1" || low == "true" || low == "yes" || low == "on"
 	}
 	if value, ok := os.LookupEnv("QUASAR_LLM_API_KEY"); ok && value != "" && cfg.LLMAPIKey == "" {
 		cfg.LLMAPIKey = value
@@ -363,6 +376,14 @@ func parseConfigWithDir(raw []byte, dir string, modelOptional bool) (config, err
 	}
 	cfg.AirPlay.defaults()
 	cfg.SmartTube.defaults()
+	cfg.FkCensor.Defaults()
+	if err := cfg.FkCensor.Validate(); err != nil {
+		return cfg, err
+	}
+	cfg.SoundCloud.Defaults()
+	if err := cfg.SoundCloud.Validate(); err != nil {
+		return cfg, err
+	}
 	if _, err := cfg.AirPlay.receiverConfig(); err != nil {
 		return cfg, err
 	}

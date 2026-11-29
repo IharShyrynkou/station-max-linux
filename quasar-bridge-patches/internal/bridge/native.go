@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +88,8 @@ type nativeRequest struct {
 	streamSentCount                 int
 	streamRecvCount                 int
 	streamSentDone                  bool
+	scChecking                      bool
+	scDeferred                      [][]byte
 }
 type Native struct {
 	connectionScope   string
@@ -113,6 +116,15 @@ type Native struct {
 	ProgressAfter     time.Duration
 	ProgressInterval  time.Duration
 	TTSReplacer       *TTSReplacer
+	FkCensor          *FkCensorCatalog
+	FkCensorBaseURL   string
+	SoundCloud        *SoundCloudClient
+	fkcQueue          []FkCensorTrack
+	fkcIndex          int
+	fkcStreamID       string
+	audioQueue        []playableQueueItem
+	audioQueueIndex   int
+	audioQueueStreamID string
 }
 
 func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native {
@@ -466,6 +478,15 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 	if e == nil {
 		return n.down(ctx, k, data)
 	}
+	fkcMatched := false
+	if r := e.GetAliceResponse(); r != nil && n.FkCensor != nil && !n.FkCensor.Disabled() && n.FkCensor.HasMatchInResponse(r) {
+		if _, changed := n.FkCensor.RewriteAliceResponse(ctx, r, n.fkcBaseURL()); changed {
+			if modifiedData, err := f.Marshal(); err == nil {
+				data = modifiedData
+				fkcMatched = true
+			}
+		}
+	}
 
 	n.mu.Lock()
 	if f.Kind() == "TtsSpeak" {
@@ -484,6 +505,14 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 	if p == nil {
 		n.mu.Unlock()
 		return n.down(ctx, k, data)
+	}
+	if p.scChecking && !p.local && !p.canceled && !isTTS {
+		p.scDeferred = append(p.scDeferred, append([]byte{}, data...))
+		if f.Kind() == "TtsSpeak" {
+			n.streams[uint32(e.GetHeader().GetStreamId())] = p
+		}
+		n.mu.Unlock()
+		return nil
 	}
 	if isTTS {
 		if p.canceled {
@@ -535,7 +564,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 		n.mu.Unlock()
 		return nil
 	}
-	if r := e.GetAliceResponse(); r != nil && p.cloud && !p.ttsStarted && canReplaceResponse(r) {
+	if r := e.GetAliceResponse(); r != nil && p.cloud && !p.ttsStarted && (canReplaceResponse(r) || (isMusicOpenSearchFallbackResponse(r) && isMusicVoiceRequest(p.text))) {
 		text := ""
 		for _, card := range r.GetResponse().GetCards() {
 			text += card.GetText() + " "
@@ -543,37 +572,161 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 		if strings.TrimSpace(text) == "" {
 			text = r.GetVoiceResponse().GetOutputSpeech().GetText()
 		}
+		cloudRefused := n.isRefusal(text) || isMusicRefusalText(text) || isMusicOpenSearchFallbackResponse(r)
 
-		if resolver, ok := n.resolver.(FallbackResolver); ok && n.isRefusal(text) {
-			p.local = true
-			if p.detector != nil {
-				p.isWhisper = p.detector.IsWhisper()
+		if n.FkCensor != nil && !n.FkCensor.Disabled() && !isSmartHomeResponse(r) {
+			if match, ok := n.FkCensor.MatchRefusedQuery(p.text, text, cloudRefused); ok {
+				p.local = true
+				if p.detector != nil {
+					p.isWhisper = p.detector.IsWhisper()
+				}
+				if n.OnRoute != nil {
+					n.OnRoute(p.id, "music")
+				}
+				streamID := newID()
+				n.fkcQueue = slices.Clone(match.Tracks)
+				n.fkcIndex = 0
+				n.fkcStreamID = streamID
+				baseURL := n.fkcBaseURL()
+				query := p.text
+				n.mu.Unlock()
+				n.wg.Go(func() {
+					if p.ctx.Err() != nil {
+						return
+					}
+					if err := n.prepareFkCensorPlayback(p, match.Track, streamID, baseURL); err != nil {
+						slog.Warn("fkcensor_refusal_prepare_failed", "request", requestTag(p.id), "query", query, "error", err)
+						n.discardSound(p)
+						_ = n.sendCancel(p.ctx, p.id)
+						_ = n.reply(p, "Сейчас не удалось включить этот трек.")
+						return
+					}
+					_ = n.sendCancel(p.ctx, p.id)
+					if err := n.reply(p, ""); err != nil {
+						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+					}
+					slog.Info("fkcensor_refusal_playback", "request", requestTag(p.id), "track_id", match.Track.ID, "title", match.Track.DisplayTitle(), "queue_len", len(match.Tracks))
+				})
+				return nil
 			}
-			if n.OnRoute != nil {
-				n.OnRoute(p.id, "llm")
-			}
-			p.ttsID = newID()
-			n.tts[p.ttsID] = p
+		}
+		if n.SoundCloud != nil && !n.SoundCloud.Disabled() && !isSmartHomeResponse(r) && isMusicVoiceRequest(p.text) && cloudRefused {
+			p.scChecking = true
+			origData := append([]byte{}, data...)
 			query := p.text
+			baseURL := n.fkcBaseURL()
+			allowLLMFallback := canReplaceResponse(r) && n.isRefusal(text)
 			n.mu.Unlock()
 			n.wg.Go(func() {
-				result, err := resolver.Fallback(p.ctx, query)
 				if p.ctx.Err() != nil {
 					return
 				}
-				if errors.Is(err, context.Canceled) {
-					n.discardStale(p)
+				tracks, err := n.SoundCloud.Search(p.ctx, query)
+				if err == nil && len(tracks) > 0 {
+					n.mu.Lock()
+					p.scChecking = false
+					p.scDeferred = nil
+					n.mu.Unlock()
+					n.startSoundCloudPlayback(p, tracks, baseURL, "refusal_or_open_search")
 					return
 				}
-				if err != nil {
-					n.discardSound(p)
-					result.Answer = "Сейчас не получилось получить ответ локальной модели."
+				if allowLLMFallback {
+					if resolver, ok := n.resolver.(FallbackResolver); ok {
+						n.mu.Lock()
+						p.scChecking = false
+						p.scDeferred = nil
+						p.local = true
+						if p.detector != nil {
+							p.isWhisper = p.detector.IsWhisper()
+						}
+						if n.OnRoute != nil {
+							n.OnRoute(p.id, "llm")
+						}
+						p.ttsID = newID()
+						n.tts[p.ttsID] = p
+						n.mu.Unlock()
+						result, err := resolver.Fallback(p.ctx, query)
+						if p.ctx.Err() != nil {
+							return
+						}
+						if errors.Is(err, context.Canceled) {
+							n.discardStale(p)
+							return
+						}
+						if err != nil {
+							n.discardSound(p)
+							result.Answer = "Сейчас не получилось получить ответ локальной модели."
+						}
+						_ = n.sendCancel(p.ctx, p.id)
+						if err := n.reply(p, result.Answer); err != nil {
+							slog.Warn("native_reply_failed", "request", requestTag(p.id))
+						}
+						slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm")
+						return
+					}
 				}
-				_ = n.sendCancel(p.ctx, p.id)
-				if err := n.reply(p, result.Answer); err != nil {
-					slog.Warn("native_reply_failed", "request", requestTag(p.id))
+				n.flushSoundCloudDeferred(p, k, origData)
+			})
+			return nil
+		}
+		if canReplaceResponse(r) {
+			if resolver, ok := n.resolver.(FallbackResolver); ok && n.isRefusal(text) {
+				p.local = true
+				if p.detector != nil {
+					p.isWhisper = p.detector.IsWhisper()
 				}
-				slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm")
+				if n.OnRoute != nil {
+					n.OnRoute(p.id, "llm")
+				}
+				p.ttsID = newID()
+				n.tts[p.ttsID] = p
+				query := p.text
+				n.mu.Unlock()
+				n.wg.Go(func() {
+					result, err := resolver.Fallback(p.ctx, query)
+					if p.ctx.Err() != nil {
+						return
+					}
+					if errors.Is(err, context.Canceled) {
+						n.discardStale(p)
+						return
+					}
+					if err != nil {
+						n.discardSound(p)
+						result.Answer = "Сейчас не получилось получить ответ локальной модели."
+					}
+					_ = n.sendCancel(p.ctx, p.id)
+					if err := n.reply(p, result.Answer); err != nil {
+						slog.Warn("native_reply_failed", "request", requestTag(p.id))
+					}
+					slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm")
+				})
+				return nil
+			}
+		}
+	}
+	if r := e.GetAliceResponse(); r != nil && !fkcMatched && p.cloud && !p.ttsStarted && n.SoundCloud != nil && !n.SoundCloud.Disabled() {
+		if shouldCheck, yMatches, _, yTitle := audioPlayQueryMismatchCheck(p.text, r); shouldCheck {
+			p.scChecking = true
+			origData := append([]byte{}, data...)
+			query := p.text
+			baseURL := n.fkcBaseURL()
+			n.mu.Unlock()
+			n.wg.Go(func() {
+				if p.ctx.Err() != nil {
+					return
+				}
+				tracks, err := n.SoundCloud.Search(p.ctx, query)
+				if err == nil && len(tracks) > 0 && tracks[0].MatchTokens > yMatches {
+					n.mu.Lock()
+					p.scChecking = false
+					p.scDeferred = nil
+					n.mu.Unlock()
+					slog.Info("soundcloud_mismatch_override", "request", requestTag(p.id), "query", query, "yandex_title", yTitle, "sc_title", tracks[0].DisplayTitle())
+					n.startSoundCloudPlayback(p, tracks, baseURL, "mismatch_override")
+					return
+				}
+				n.flushSoundCloudDeferred(p, k, origData)
 			})
 			return nil
 		}
@@ -672,6 +825,12 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			if err := n.speakLocal(p, file); err != nil {
 				slog.Warn("native_local_speak_failed", "request", requestTag(p.id), "err", err)
 			}
+			return
+		}
+		if n.maybeStepFkCensor(p, text) {
+			return
+		}
+		if n.maybePlaySoundCloudExplicit(p, text) {
 			return
 		}
 		result := Resolution{Route: "yandex"}

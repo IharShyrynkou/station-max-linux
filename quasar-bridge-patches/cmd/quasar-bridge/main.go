@@ -289,6 +289,11 @@ func main() {
 	}
 	defer logs.Close()
 	proxy.Journal = logs
+	fkCensor := bridge.NewFkCensorCatalog(cfg.FkCensor)
+	fkCensor.Start(ctx)
+	soundCloud := bridge.NewSoundCloudClient(cfg.SoundCloud)
+	soundCloud.Warm(ctx)
+	fkcBase := resolveFkCensorBaseURL(cfg)
 	if cfg.Mode == "hybrid" {
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
@@ -314,6 +319,9 @@ func main() {
 			n.GateText = false
 			n.ShouldListen = cfg.ListenAfterReply
 			n.TTSReplacer = ttsReplacer
+			n.FkCensor = fkCensor
+			n.FkCensorBaseURL = fkcBase
+			n.SoundCloud = soundCloud
 			if cfg.LocalProgress.Enabled {
 				n.ProgressAfter = time.Duration(cfg.LocalProgress.AfterMS) * time.Millisecond
 				n.ProgressInterval = time.Duration(cfg.LocalProgress.IntervalMS) * time.Millisecond
@@ -333,6 +341,12 @@ func main() {
 	if musicQueue != nil {
 		mux.Handle("/music-stream/", musicQueue)
 	}
+	if fkCensor != nil && !fkCensor.Disabled() {
+		mux.Handle("/fkc-audio/", fkCensor)
+	}
+	if soundCloud != nil && !soundCloud.Disabled() {
+		mux.Handle("/sc-audio/", soundCloud)
+	}
 	mcpConfigured := 0
 	if cfg.Mode == "hybrid" && cfg.AssistantTools.Enabled {
 		for _, server := range cfg.AssistantTools.MCPServers {
@@ -344,7 +358,7 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		state := engine.RoutingStatus()
-		data, _ := json.Marshal(map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": hc != nil && cfg.Mode == "hybrid", "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "speaker_subscriptions": subscriptions.Snapshot()})
+		data, _ := json.Marshal(map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": hc != nil && cfg.Mode == "hybrid", "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "fkcensor_tracks": fkCensor.TrackCount(), "soundcloud_enabled": !soundCloud.Disabled(), "speaker_subscriptions": subscriptions.Snapshot()})
 		_, _ = w.Write(data)
 	})
 	mux.Handle("/uni.ws", proxy)
@@ -390,12 +404,29 @@ func main() {
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
-	slog.Info("listening", "address", cfg.Listen, "mode", cfg.Mode, "routing_revision", engine.RoutingStatus().Revision)
+	slog.Info("listening", "address", cfg.Listen, "mode", cfg.Mode, "routing_revision", engine.RoutingStatus().Revision, "fkcensor_tracks", fkCensor.TrackCount())
 	err = serveBridgeHTTP(server, cfg.TLSCert, cfg.TLSKey, cleanupAirPlay)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("listener failed")
 		os.Exit(1)
 	}
+}
+
+func resolveFkCensorBaseURL(cfg config) string {
+	if cfg.FkCensor.BaseURL != "" {
+		return strings.TrimRight(cfg.FkCensor.BaseURL, "/")
+	}
+	if cfg.AssistantTools.MusicBaseURL != "" {
+		return strings.TrimRight(cfg.AssistantTools.MusicBaseURL, "/")
+	}
+	if base := musicBaseURL(cfg); base != "" {
+		return strings.TrimRight(base, "/")
+	}
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil || port == "" {
+		port = "8443"
+	}
+	return "http://127.0.0.1:" + port
 }
 
 // Keep resource cleanup inside the serving call: main may exit after a listener
