@@ -17,7 +17,7 @@
 ## 1. Возможности комплекса
 
 * 🎵 **Музыка без цензуры и fallback на SoundCloud:** Полный обход ограничений Яндекс Музыки прямо на уровне голосового моста:
-  * **Цензуры больше нет (`FkCensorData`):** Мост синхронизируется с базой [`FkCensorData`](https://github.com/fcensor-data/FkCensorData) (2300+ треков) и в реальном времени подменяет зацензуренные, заблокированные и удалённые треки/альбомы на оригинальные версии через локальный HTTP-прокси `/fkc-audio/` (MP3 / FLAC / AAC).
+  * **Цензуры больше нет ([`F_ckCensor`](https://github.com/S4YN3X/F_ckCensor) / [`FkCensorData`](https://github.com/fcensor-data/FkCensorData)):** Мост использует наработки проекта [`F_ckCensor`](https://github.com/S4YN3X/F_ckCensor), синхронизируется с открытой базой [`FkCensorData`](https://github.com/fcensor-data/FkCensorData) (2300+ треков) и в реальном времени подменяет зацензуренные, заблокированные и удалённые треки/альбомы на оригинальные версии через локальный HTTP-прокси `/fkc-audio/` (MP3 / FLAC / AAC).
   * **Автоматический fallback на SoundCloud:** Если трека нет ни в Яндекс Музыке, ни в базе `FkCensorData` (Алиса отказала, вернула пустой поиск `open_search`, либо Яндекс подставил *другой* трек вместо запрошенного — срабатывает проверка совпадения названия/артиста), мост автоматически находит нужный трек на **SoundCloud** и запускает поток через `/sc-audio/` (progressive MP3 / fMP4 HLS).
   * **Прямой запуск и очередь:** Голосовая команда *«Алиса, включи на саундклауде ...»* сразу ищет трек на SoundCloud, а команды *«дальше»* / *«следующий трек»* и *«назад»* / *«предыдущий трек»* листают найденную очередь.
 * 🔓 **Полноценный Root и персистентность:** Снятие ограничений через уязвимость видеоядра Mali GPU (`esc-flip`), постоянный Root-демон `rootd` и Dropbear SSH (порт 2222), автоматически стартующие при перезагрузке колонки.
@@ -311,7 +311,7 @@ Quasar Bridge поддерживает два варианта реализац�
 | *«Домой»* / *«Главный экран»* | `keyevent 127; keyevent 3` | *Без звука (Zero TTS)* |
 
 ### Музыка без цензуры и SoundCloud Fallback
-Цензуры в Яндекс Музыке больше нет: все голосовые музыкальные запросы автоматически проходят через двухуровневый движок `FkCensorData` + `SoundCloud`:
+Цензуры в Яндекс Музыке больше нет: все голосовые музыкальные запросы автоматически проходят через двухуровневый движок на базе проекта [`F_ckCensor`](https://github.com/S4YN3X/F_ckCensor) (`FkCensorData`) + `SoundCloud`:
 
 | Сценарий | Как работает | Источник аудио |
 |---|---|---|
@@ -596,7 +596,10 @@ station-stream yandex <STATION_IP>
 ### 14.2 Основная лицензия
 Исходный код авторских адаптеров, скриптов автоматизации, демонов и сетевого моста распространяется под свободной лицензией **MIT** (см. файл [LICENSE](LICENSE)).
 
-### 14.3 Источники и авторы сторонних компонентов (Credits & Upstream)
+### 14.3 Благодарности, источники и авторы сторонних компонентов (Credits & Upstream)
+
+Особая благодарность авторам и участникам следующих открытых проектов, без которых ключевые возможности комплекса были бы невозможны:
+* 🙏 **Команде проекта [F_ckCensor](https://github.com/S4YN3X/F_ckCensor) (`S4YN3X` и контрибьюторам базы [FkCensorData](https://github.com/fcensor-data/FkCensorData)):** огромное спасибо за создание, развитие и поддержку открытого индекса оригинальных треков и возвращение музыки без цензуры в Яндекс Музыку!
 
 | Компонент / Модуль | Описание и назначение | Источник / Upstream | Лицензия |
 |---|---|---|---|
@@ -609,7 +612,7 @@ station-stream yandex <STATION_IP>
 | **Librespot** | Open Source клиент библиотеки Spotify Connect | [librespot-org/librespot](https://github.com/librespot-org/librespot) | MIT |
 | **MediaDaemon / MediaSeeker** | Нативный Android bridge к ISessionController и ExoPlayer | Авторская разработка на Android Bionic / DEX | MIT |
 | **Station Bot** | Дистанционное Telegram-управление Станцией на Go | Авторская разработка в рамках проекта | MIT |
-| **FkCensorData** | Индекс оригинальных (незацензуренных и удалённых) треков для Яндекс Музыки | [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) / [fcensor-data/FkCensorData](https://github.com/fcensor-data/FkCensorData) | Open Data |
+| **F_ckCensor / FkCensorData** | Проект обхода цензуры и открытый индекс оригинальных/удалённых треков Яндекс Музыки (огромная благодарность авторам!) | [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) · [fcensor-data/FkCensorData](https://github.com/fcensor-data/FkCensorData) | Open Data |
 | **Zona TV** | Каталог фильмов и сериалов для Android TV | [mobi.zona](https://w1.zona.pub/) (Стороннее ПО) | Freeware |
 | **LazyMedia Deluxe** | Каталог и агрегатор медиаконтента для Android TV | [LazyCat Software](https://lazymedia.su/) (Стороннее ПО) | Freeware |
 

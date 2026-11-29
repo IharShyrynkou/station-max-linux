@@ -426,7 +426,7 @@ For the complete reverse-engineering analysis, Protobuf schema definitions (`TTt
 
 Quasar Bridge eliminates Yandex Music censorship and fills missing catalog gaps transparently in `internal/bridge/fkcensor.go`, `internal/bridge/soundcloud.go`, and `internal/bridge/native.go`:
 
-1. **Zero-Censorship Substitution (`FkCensorData`):**
+1. **Zero-Censorship Substitution (`FkCensorData` / [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor)):**
    - `FkCensorCatalog` syncs `list_v2.json` from `fcensor-data/FkCensorData` (default every 20 min, cached to `/data/quasar-bridge/fkcensor_cache.json`).
    - `RewriteAliceResponse` inspects cloud `audio_play` / `audio_play_prefetch` directives, substitutes matching censored/substituted track URLs with `http://<host>:8443/fkc-audio/<id>.<ext>` (probed MP3 / FLAC / AAC), and strips `decode_key` / `encryption`.
    - When Yandex refuses a deleted track or album, `MatchRefusedQuery` resolves the query locally (with `bestAlbumScore >= 60` / `bestTrackScore >= 60` thresholds) and queues playback immediately without TTS interruption.
