@@ -221,6 +221,8 @@ sequenceDiagram
 | `/opt/quasar-bridge/bin/station-bot` | Station Max Telegram Control Bot binary | `755`, root:root |
 | `/opt/station-bot/bot.env` | Telegram bot environment & user whitelist | `600`, root:root |
 | `/etc/systemd/system/station-bot.service` | Systemd service unit for station-bot | `644`, root:root |
+| `/data/quasar-bridge/fkcensor_cache.json` | Cached FkCensorData catalog index (`list_v2.json`) | `600`, root:root |
+| `/data/quasar-bridge/soundcloud_client_id` | Cached public SoundCloud web `client_id` | `600`, root:root |
 
 ---
 
@@ -244,6 +246,8 @@ Before reporting completion of any maintenance or deployment task, verify:
 - [ ] Alice dialog banner dismiss: «Алиса, включи на ютубе новое видео» launches video and banner automatically vanishes without pressing Back on remote.
 - [ ] Safe pause: «Алиса, стоп» pauses video safely without force-closing the app.
 - [ ] SmartTube package auto-detection resolves Release (`org.smarttube.stable`) when installed.
+- [ ] `curl -s http://<STATION_OR_SERVER_IP>:8443/healthz` shows `fkcensor_tracks` > 0 and `"soundcloud_enabled": true`.
+- [ ] `curl -sI http://<STATION_OR_SERVER_IP>:8443/sc-audio/<track_id>.m4a` returns HTTP 200.
 
 ---
 
@@ -415,4 +419,21 @@ For the complete reverse-engineering analysis, Protobuf schema definitions (`TTt
    - **Spectral Tilt / Moving Average Ratio:** High-pass vs low-pass (1 kHz cutoff) energy ratio distinguishes whisper ($> 1.25$) from voiced vowels ($< 0.90$).
 4. **Cloud TTS Emotion Flag:** In `Native.synthesize()`, when `p.isWhisper` is true, `TTtsGenerate.Emotion = "whisper"` is dispatched to Yandex UniProxy SpeechKit, producing Alice's official neural whisper voice (`shitova`).
 5. **Future Note on LLM Prompts:** As specified by user directive, LLM prompts remain unmodified for now. Dynamic prompt brevity constraints can be added in the future as documented in `RESEARCH_WHISPER_VOICE.md` Section 5.
+
+---
+
+## 10. Uncensored Music (`FkCensorData`) & SoundCloud Fallback Architecture
+
+Quasar Bridge eliminates Yandex Music censorship and fills missing catalog gaps transparently in `internal/bridge/fkcensor.go`, `internal/bridge/soundcloud.go`, and `internal/bridge/native.go`:
+
+1. **Zero-Censorship Substitution (`FkCensorData`):**
+   - `FkCensorCatalog` syncs `list_v2.json` from `fcensor-data/FkCensorData` (default every 20 min, cached to `/data/quasar-bridge/fkcensor_cache.json`).
+   - `RewriteAliceResponse` inspects cloud `audio_play` / `audio_play_prefetch` directives, substitutes matching censored/substituted track URLs with `http://<host>:8443/fkc-audio/<id>.<ext>` (probed MP3 / FLAC / AAC), and strips `decode_key` / `encryption`.
+   - When Yandex refuses a deleted track or album, `MatchRefusedQuery` resolves the query locally (with `bestAlbumScore >= 60` / `bestTrackScore >= 60` thresholds) and queues playback immediately without TTS interruption.
+2. **SoundCloud Fallback & Mismatch Guard:**
+   - Triggered when Yandex fails/refuses a music query (`cloudRefused` or `open_search` + `screen_on` fallback) after a `FkCensorData` miss, or on explicit voice commands matching `саундклауд` / `soundcloud` (`maybePlaySoundCloudExplicit`).
+   - `audioPlayQueryMismatchCheck` compares requested query tokens (with Ru↔Lat transliteration) against Yandex `audio_play` metadata; if Yandex substituted an unrelated track (e.g., `"Sid & Nancy"` for `"Lumen Государство"`), `Native.Server()` defers downstream frames (`scChecking` / `scDeferred`), searches SoundCloud, and overrides playback via `startSoundCloudPlayback`.
+   - `SoundCloudClient` auto-discovers and caches `client_id` from `a-v2.sndcdn.com` JS bundles (auto-refreshing on HTTP 401), filters snipped previews, downranks remixes/covers when original is wanted, and serves streams at `/sc-audio/<id>.<ext>` (progressive MP3 with `Range` support, or fMP4 HLS init + segment concatenation).
+3. **Unified Queue Navigation:**
+   - Both `FkCensorData` (`fkcQueue` / `fkcStreamID`) and `SoundCloud` (`audioQueue` / `audioQueueStreamID`) support *«дальше»* / *«следующий трек»* / *«назад»* / *«предыдущий трек»* via `maybeStepAudioQueue`.
 
