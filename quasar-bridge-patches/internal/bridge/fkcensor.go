@@ -735,6 +735,14 @@ func isAudioPlayDirective(d *directives.TDirective) bool {
 	return name == "audio_play" || name == "audio_play_prefetch"
 }
 
+func isAudioSessionStopDirective(d *directives.TDirective) bool {
+	if d == nil {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(d.GetName()))
+	return name == "clear_queue" || name == "audio_stop"
+}
+
 func readDirectivePayloadMap(d *directives.TDirective) (map[string]any, bool, bool) {
 	m, kind, ok := inspectDirectivePayloadMap(d)
 	return m, kind == "raw_json", ok
@@ -1297,6 +1305,10 @@ func (n *Native) prepareFkCensorPlayback(p *nativeRequest, track FkCensorTrack, 
 	}
 	p.soundRequest = &req
 	p.soundDirective = dir
+	p.soundExtraDirectives = nil
+	n.audioQueueStreamID = ""
+	n.scPreparedNext = scPreparedTransition{}
+	n.scSessionGen++
 	return nil
 }
 
@@ -1331,11 +1343,14 @@ func fkcQueueNavigationCommand(text string) string {
 }
 
 type playableQueueItem struct {
-	URL      string
-	Title    string
-	Subtitle string
-	Artwork  string
-	Format   string
+	URL        string
+	Title      string
+	Subtitle   string
+	Artwork    string
+	Format     string
+	Source     string
+	TrackID    string
+	DurationMS int64
 }
 
 func (n *Native) maybeStepFkCensor(p *nativeRequest, text string) bool {
@@ -1352,15 +1367,40 @@ func (n *Native) maybeStepAudioQueue(p *nativeRequest, text string) bool {
 	}
 	playerState := sound.CurrentPlayback(p.ctx)
 	n.mu.Lock()
-	if playerState.StreamID != "" && playerState.StreamID == n.audioQueueStreamID && len(n.audioQueue) > 1 {
+	if playerState.StreamID != "" && playerState.StreamID == n.audioQueueStreamID && len(n.audioQueue) > 0 {
+		n.scFailStreak = 0
 		if dirCmd == "next" {
-			n.audioQueueIndex = (n.audioQueueIndex + 1) % len(n.audioQueue)
-		} else {
-			n.audioQueueIndex = (n.audioQueueIndex - 1 + len(n.audioQueue)) % len(n.audioQueue)
+			n.mu.Unlock()
+			item, streamID, ok := n.nextSoundCloudOrQueueItem(p.ctx, playerState.StreamID)
+			if !ok {
+				return false
+			}
+			n.mu.Lock()
+			p.local = true
+			if n.OnRoute != nil {
+				n.OnRoute(p.id, "music")
+			}
+			n.mu.Unlock()
+			if err := n.prepareQueueItemPlayback(p, item, streamID); err != nil {
+				slog.Warn("audio_queue_step_failed", "request", requestTag(p.id), "error", err)
+				return false
+			}
+			_ = n.sendCancel(p.ctx, p.id)
+			if err := n.reply(p, ""); err != nil {
+				slog.Warn("native_reply_failed", "request", requestTag(p.id))
+			}
+			slog.Info("audio_queue_step", "request", requestTag(p.id), "direction", dirCmd, "track_id", item.TrackID, "title", item.Title, "url", item.URL)
+			return true
 		}
+		if len(n.audioQueue) <= 1 {
+			n.mu.Unlock()
+			return false
+		}
+		n.audioQueueIndex = (n.audioQueueIndex - 1 + len(n.audioQueue)) % len(n.audioQueue)
 		item := n.audioQueue[n.audioQueueIndex]
 		streamID := newID()
 		n.audioQueueStreamID = streamID
+		n.scPreparedNext = scPreparedTransition{}
 		p.local = true
 		if n.OnRoute != nil {
 			n.OnRoute(p.id, "music")
@@ -1375,7 +1415,7 @@ func (n *Native) maybeStepAudioQueue(p *nativeRequest, text string) bool {
 		if err := n.reply(p, ""); err != nil {
 			slog.Warn("native_reply_failed", "request", requestTag(p.id))
 		}
-		slog.Info("audio_queue_step", "request", requestTag(p.id), "direction", dirCmd, "title", item.Title, "url", item.URL)
+		slog.Info("audio_queue_step", "request", requestTag(p.id), "direction", dirCmd, "track_id", item.TrackID, "title", item.Title, "url", item.URL)
 		return true
 	}
 	if playerState.StreamID == "" || playerState.StreamID != n.fkcStreamID || len(n.fkcQueue) <= 1 {
@@ -1410,42 +1450,17 @@ func (n *Native) maybeStepAudioQueue(p *nativeRequest, text string) bool {
 }
 
 func (n *Native) prepareQueueItemPlayback(p *nativeRequest, item playableQueueItem, streamID string) error {
-	format := item.Format
-	if format == "" {
-		format = fkCensorAudioFormatMP3
-	}
-	meta := map[string]any{"title": item.Title}
-	if item.Subtitle != "" {
-		meta["subtitle"] = item.Subtitle
-	}
-	if item.Artwork != "" {
-		meta["art_image_url"] = item.Artwork
-	}
-	payload, err := structpb.NewStruct(map[string]any{
-		"stream": map[string]any{
-			"id":        streamID,
-			"url":       item.URL,
-			"format":    format,
-			"type":      "Track",
-			"offset_ms": 0,
-		},
-		"metadata":    meta,
-		"screen_type": "Default",
-		"set_pause":   false,
-	})
+	dir, resolvedStreamID, err := buildAudioPlayDirective(item, streamID)
 	if err != nil {
 		return err
 	}
-	dir := &directives.TDirective{
-		Type:          "client_action",
-		Name:          "audio_play",
-		AnalyticsType: "audio_play",
-		IsLedSilent:   true,
-		PayloadType:   &directives.TDirective_Payload{Payload: payload},
+	var extra []*soundDirective
+	if item.Source == queueSourceSoundCloud {
+		extra = []*soundDirective{makeSoundCloudNextDirective(resolvedStreamID, item.TrackID)}
 	}
 	req := sound.Request{
 		URL:      item.URL,
-		StreamID: streamID,
+		StreamID: resolvedStreamID,
 		Title:    item.Title,
 	}
 	n.mu.Lock()
@@ -1455,5 +1470,6 @@ func (n *Native) prepareQueueItemPlayback(p *nativeRequest, item playableQueueIt
 	}
 	p.soundRequest = &req
 	p.soundDirective = dir
+	p.soundExtraDirectives = extra
 	return nil
 }

@@ -19,9 +19,14 @@ import (
 	"sync"
 	"time"
 
+	common "github.com/freequasar/quasar-go-genproto/proto/alice/megamind/protos/common"
 	directives "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/directives"
+	request "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_request"
 	response "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/alice_response"
+	header "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
+	client "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"quasarbridge/internal/sound"
@@ -35,6 +40,15 @@ const (
 	soundCloudAudioPrefix      = "/sc-audio/"
 	soundCloudMaxMetaBytes     = 8 << 20
 	soundCloudTrackCacheTTL    = 10 * time.Minute
+	soundCloudRelatedLimit     = 25
+	soundCloudRelatedTimeout   = 8 * time.Second
+	soundCloudMaxFailStreak    = 3
+	scCallbackStarted          = "quasar_bridge_sc_started"
+	scCallbackFinished         = "quasar_bridge_sc_finished"
+	scCallbackStopped          = "quasar_bridge_sc_stopped"
+	scCallbackFailed           = "quasar_bridge_sc_failed"
+	scCallbackNext             = "quasar_bridge_sc_next"
+	queueSourceSoundCloud      = "soundcloud"
 )
 
 var (
@@ -311,6 +325,56 @@ type scAPITrack struct {
 	} `json:"media"`
 }
 
+func isPlayableSCTranscoding(tc scTranscoding) bool {
+	if tc.URL == "" || tc.Snipped {
+		return false
+	}
+	return (tc.Protocol == "progressive" && strings.Contains(tc.MimeType, "audio/mpeg")) ||
+		(tc.Protocol == "hls" && strings.Contains(tc.MimeType, "audio/mp4"))
+}
+
+func parseSCAPITrack(item scAPITrack, now time.Time) (SoundCloudTrack, bool) {
+	if item.ID == 0 || len(item.Media.Transcodings) == 0 {
+		return SoundCloudTrack{}, false
+	}
+	var transcodings []scTranscoding
+	hasFullStream := false
+	for _, tc := range item.Media.Transcodings {
+		if tc.URL == "" {
+			continue
+		}
+		parsed := scTranscoding{
+			URL:      tc.URL,
+			Protocol: tc.Format.Protocol,
+			MimeType: tc.Format.MimeType,
+			Snipped:  tc.Snipped,
+		}
+		if isPlayableSCTranscoding(parsed) {
+			hasFullStream = true
+		}
+		transcodings = append(transcodings, parsed)
+	}
+	if len(transcodings) == 0 {
+		return SoundCloudTrack{}, false
+	}
+	artist := strings.TrimSpace(item.User.Username)
+	if item.PublisherMetadata != nil && strings.TrimSpace(item.PublisherMetadata.Artist) != "" {
+		artist = strings.TrimSpace(item.PublisherMetadata.Artist)
+	}
+	tr := SoundCloudTrack{
+		ID:            strconv.FormatInt(item.ID, 10),
+		Title:         strings.TrimSpace(item.Title),
+		Artist:        artist,
+		DurationMS:    item.Duration,
+		PlaybackCount: item.PlaybackCount,
+		ArtworkURL:    strings.TrimSpace(item.ArtworkURL),
+		Auth:          item.TrackAuthorization,
+		Transcodings:  transcodings,
+		cachedAt:      now,
+	}
+	return tr, hasFullStream
+}
+
 // Search queries SoundCloud for tracks matching voiceQuery and returns ranked playable results.
 func (s *SoundCloudClient) Search(ctx context.Context, voiceQuery string) ([]SoundCloudTrack, error) {
 	if s.Disabled() {
@@ -335,44 +399,12 @@ func (s *SoundCloudClient) Search(ctx context.Context, voiceQuery string) ([]Sou
 	}
 
 	wantsVariant := queryWantsVariant(cleanQuery)
+	now := time.Now()
 	var ranked []SoundCloudTrack
 	for _, item := range parsed.Collection {
-		if item.ID == 0 || len(item.Media.Transcodings) == 0 {
+		tr, hasFullStream := parseSCAPITrack(item, now)
+		if !hasFullStream || tr.DurationMS < 25000 {
 			continue
-		}
-		var transcodings []scTranscoding
-		hasFullStream := false
-		for _, tc := range item.Media.Transcodings {
-			if tc.URL == "" {
-				continue
-			}
-			if !tc.Snipped && (tc.Format.Protocol == "progressive" || tc.Format.Protocol == "hls") {
-				hasFullStream = true
-			}
-			transcodings = append(transcodings, scTranscoding{
-				URL:      tc.URL,
-				Protocol: tc.Format.Protocol,
-				MimeType: tc.Format.MimeType,
-				Snipped:  tc.Snipped,
-			})
-		}
-		if !hasFullStream || item.Duration < 25000 {
-			continue
-		}
-		artist := strings.TrimSpace(item.User.Username)
-		if item.PublisherMetadata != nil && strings.TrimSpace(item.PublisherMetadata.Artist) != "" {
-			artist = strings.TrimSpace(item.PublisherMetadata.Artist)
-		}
-		tr := SoundCloudTrack{
-			ID:            strconv.FormatInt(item.ID, 10),
-			Title:         strings.TrimSpace(item.Title),
-			Artist:        artist,
-			DurationMS:    item.Duration,
-			PlaybackCount: item.PlaybackCount,
-			ArtworkURL:    strings.TrimSpace(item.ArtworkURL),
-			Auth:          item.TrackAuthorization,
-			Transcodings:  transcodings,
-			cachedAt:      time.Now(),
 		}
 		score, matchCount := scoreSoundCloudCandidate(cleanQuery, qTokens, tr, wantsVariant)
 		if score <= 0 {
@@ -401,22 +433,62 @@ func (s *SoundCloudClient) Search(ctx context.Context, voiceQuery string) ([]Sou
 		ranked = ranked[:10]
 	}
 
-	s.mu.Lock()
-	for _, tr := range ranked {
-		s.tracks[tr.ID] = tr
-	}
-	s.mu.Unlock()
+	s.cacheTracks(ranked)
 	return ranked, nil
 }
 
-func (s *SoundCloudClient) fetchSearchJSON(ctx context.Context, cleanQuery string) ([]byte, error) {
+// Related queries SoundCloud recommendations for trackID and returns strictly playable tracks.
+func (s *SoundCloudClient) Related(ctx context.Context, trackID string) ([]SoundCloudTrack, error) {
+	if s.Disabled() {
+		return nil, errors.New("soundcloud disabled")
+	}
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
+		return nil, errors.New("empty track id")
+	}
+	raw, err := s.fetchAPIJSON(ctx, "related", func(cid string) string {
+		return fmt.Sprintf("%s/tracks/%s/related?client_id=%s&limit=%d&linked_partitioning=1",
+			strings.TrimRight(s.apiBase, "/"), url.PathEscape(trackID), url.QueryEscape(cid), soundCloudRelatedLimit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var parsed scSearchResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	var related []SoundCloudTrack
+	for _, item := range parsed.Collection {
+		tr, hasFullStream := parseSCAPITrack(item, now)
+		if !hasFullStream || tr.DurationMS < 25000 || tr.ID == trackID {
+			continue
+		}
+		related = append(related, tr)
+	}
+	s.cacheTracks(related)
+	return related, nil
+}
+
+func (s *SoundCloudClient) cacheTracks(tracks []SoundCloudTrack) {
+	if len(tracks) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, tr := range tracks {
+		s.tracks[tr.ID] = tr
+	}
+	s.mu.Unlock()
+}
+
+func (s *SoundCloudClient) fetchAPIJSON(ctx context.Context, label string, buildURL func(clientID string) string) ([]byte, error) {
 	cid, err := s.ensureClientID(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		u := fmt.Sprintf("%s/search/tracks?q=%s&client_id=%s&limit=10",
-			strings.TrimRight(s.apiBase, "/"), url.QueryEscape(cleanQuery), url.QueryEscape(cid))
+		u := buildURL(cid)
 		body, code, err := s.httpGetBytes(ctx, u)
 		if err != nil {
 			return nil, err
@@ -431,9 +503,16 @@ func (s *SoundCloudClient) fetchSearchJSON(ctx context.Context, cleanQuery strin
 			}
 			continue
 		}
-		return nil, fmt.Errorf("soundcloud search HTTP %d", code)
+		return nil, fmt.Errorf("soundcloud %s HTTP %d", label, code)
 	}
-	return nil, errors.New("soundcloud search failed")
+	return nil, fmt.Errorf("soundcloud %s failed", label)
+}
+
+func (s *SoundCloudClient) fetchSearchJSON(ctx context.Context, cleanQuery string) ([]byte, error) {
+	return s.fetchAPIJSON(ctx, "search", func(cid string) string {
+		return fmt.Sprintf("%s/search/tracks?q=%s&client_id=%s&limit=10",
+			strings.TrimRight(s.apiBase, "/"), url.QueryEscape(cleanQuery), url.QueryEscape(cid))
+	})
 }
 
 func stripSoundCloudQueryPrefixes(raw string) string {
@@ -561,59 +640,19 @@ func (s *SoundCloudClient) fetchTrackByID(ctx context.Context, trackID string) (
 		return cached, nil
 	}
 
-	cid, err := s.ensureClientID(ctx, false)
+	body, err := s.fetchAPIJSON(ctx, "track", func(cid string) string {
+		return fmt.Sprintf("%s/tracks/%s?client_id=%s", strings.TrimRight(s.apiBase, "/"), url.PathEscape(trackID), url.QueryEscape(cid))
+	})
 	if err != nil {
 		return SoundCloudTrack{}, err
-	}
-	u := fmt.Sprintf("%s/tracks/%s?client_id=%s", strings.TrimRight(s.apiBase, "/"), url.PathEscape(trackID), url.QueryEscape(cid))
-	body, code, err := s.httpGetBytes(ctx, u)
-	if err != nil {
-		return SoundCloudTrack{}, err
-	}
-	if code == http.StatusUnauthorized || code == http.StatusForbidden {
-		cid, err = s.ensureClientID(ctx, true)
-		if err != nil {
-			return SoundCloudTrack{}, err
-		}
-		u = fmt.Sprintf("%s/tracks/%s?client_id=%s", strings.TrimRight(s.apiBase, "/"), url.PathEscape(trackID), url.QueryEscape(cid))
-		body, code, err = s.httpGetBytes(ctx, u)
-		if err != nil {
-			return SoundCloudTrack{}, err
-		}
-	}
-	if code != http.StatusOK {
-		return SoundCloudTrack{}, fmt.Errorf("soundcloud track HTTP %d", code)
 	}
 	var item scAPITrack
 	if err := json.Unmarshal(body, &item); err != nil {
 		return SoundCloudTrack{}, err
 	}
-	var transcodings []scTranscoding
-	for _, tc := range item.Media.Transcodings {
-		if tc.URL == "" {
-			continue
-		}
-		transcodings = append(transcodings, scTranscoding{
-			URL:      tc.URL,
-			Protocol: tc.Format.Protocol,
-			MimeType: tc.Format.MimeType,
-			Snipped:  tc.Snipped,
-		})
-	}
-	artist := strings.TrimSpace(item.User.Username)
-	if item.PublisherMetadata != nil && strings.TrimSpace(item.PublisherMetadata.Artist) != "" {
-		artist = strings.TrimSpace(item.PublisherMetadata.Artist)
-	}
-	tr := SoundCloudTrack{
-		ID:            strconv.FormatInt(item.ID, 10),
-		Title:         strings.TrimSpace(item.Title),
-		Artist:        artist,
-		DurationMS:    item.Duration,
-		PlaybackCount: item.PlaybackCount,
-		ArtworkURL:    strings.TrimSpace(item.ArtworkURL),
-		Auth:          item.TrackAuthorization,
-		Transcodings:  transcodings,
-		cachedAt:      time.Now(),
+	tr, _ := parseSCAPITrack(item, time.Now())
+	if tr.ID == "" {
+		return SoundCloudTrack{}, errors.New("soundcloud track missing metadata or transcodings")
 	}
 	s.mu.Lock()
 	s.tracks[trackID] = tr
@@ -837,33 +876,73 @@ func (s *SoundCloudClient) proxyFMP4Segments(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-// MakeAudioPlayDirective builds a native audio_play client_action directive for SoundCloud playback.
-func (s *SoundCloudClient) MakeAudioPlayDirective(tr SoundCloudTrack, streamID, baseURL string) (*directives.TDirective, error) {
+func (s *SoundCloudClient) soundCloudTrackQueueItem(tr SoundCloudTrack, baseURL string) playableQueueItem {
+	return playableQueueItem{
+		URL:        s.LocalTrackURL(baseURL, tr),
+		Title:      tr.Title,
+		Subtitle:   tr.Artist,
+		Artwork:    tr.ArtworkURL,
+		Format:     fkCensorAudioFormatMP3,
+		Source:     queueSourceSoundCloud,
+		TrackID:    tr.ID,
+		DurationMS: tr.DurationMS,
+	}
+}
+
+func buildAudioPlayDirective(item playableQueueItem, streamID string) (*directives.TDirective, string, error) {
 	if streamID == "" {
 		streamID = newID()
 	}
-	localURL := s.LocalTrackURL(baseURL, tr)
-	meta := map[string]any{"title": tr.Title}
-	if tr.Artist != "" {
-		meta["subtitle"] = tr.Artist
+	format := item.Format
+	if format == "" {
+		format = fkCensorAudioFormatMP3
 	}
-	if tr.ArtworkURL != "" {
-		meta["art_image_url"] = tr.ArtworkURL
+	streamMap := map[string]any{
+		"id":        streamID,
+		"url":       item.URL,
+		"format":    format,
+		"type":      "Track",
+		"offset_ms": 0,
 	}
-	payload, err := structpb.NewStruct(map[string]any{
-		"stream": map[string]any{
-			"id":        streamID,
-			"url":       localURL,
-			"format":    fkCensorAudioFormatMP3,
-			"type":      "Track",
-			"offset_ms": 0,
-		},
+	if item.DurationMS > 0 {
+		streamMap["duration_ms"] = item.DurationMS
+	}
+	meta := map[string]any{"title": item.Title}
+	if item.Subtitle != "" {
+		meta["subtitle"] = item.Subtitle
+	}
+	if item.Artwork != "" {
+		meta["art_image_url"] = item.Artwork
+	}
+	payloadMap := map[string]any{
+		"stream":      streamMap,
 		"metadata":    meta,
 		"screen_type": "Default",
 		"set_pause":   false,
-	})
+	}
+	if item.Source == queueSourceSoundCloud {
+		makeCallback := func(name string) map[string]any {
+			return map[string]any{
+				"type":          "server_action",
+				"name":          name,
+				"ignore_answer": false,
+				"is_led_silent": true,
+				"payload": map[string]any{
+					"stream_id": streamID,
+					"track_id":  item.TrackID,
+				},
+			}
+		}
+		payloadMap["callbacks"] = map[string]any{
+			"on_started":  makeCallback(scCallbackStarted),
+			"on_finished": makeCallback(scCallbackFinished),
+			"on_stopped":  makeCallback(scCallbackStopped),
+			"on_failed":   makeCallback(scCallbackFailed),
+		}
+	}
+	payload, err := structpb.NewStruct(payloadMap)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	return &directives.TDirective{
 		Type:          "client_action",
@@ -871,7 +950,39 @@ func (s *SoundCloudClient) MakeAudioPlayDirective(tr SoundCloudTrack, streamID, 
 		AnalyticsType: "audio_play",
 		IsLedSilent:   true,
 		PayloadType:   &directives.TDirective_Payload{Payload: payload},
-	}, nil
+	}, streamID, nil
+}
+
+// makeSoundCloudNextDirective appends a silent non-ignored server_action after
+// a SoundCloud audio_play directive. Station Max's DirectiveSequencer keeps
+// trailing server_actions across natural EOS (Result=1) and prefetches them
+// during playback, while dropping the chain on user Pause/Stop (Result=2).
+func makeSoundCloudNextDirective(streamID, trackID string) *directives.TDirective {
+	payload, _ := structpb.NewStruct(map[string]any{
+		"stream_id": streamID,
+		"track_id":  trackID,
+	})
+	return &directives.TDirective{
+		Type:         "server_action",
+		Name:         scCallbackNext,
+		IgnoreAnswer: false,
+		IsLedSilent:  true,
+		PayloadType:  &directives.TDirective_Payload{Payload: payload},
+	}
+}
+
+type scPreparedTransition struct {
+	ForStreamID  string
+	NextStreamID string
+	NextIndex    int
+	NextItem     playableQueueItem
+	Gen          uint64
+}
+
+// MakeAudioPlayDirective builds a native audio_play client_action directive for SoundCloud playback.
+func (s *SoundCloudClient) MakeAudioPlayDirective(tr SoundCloudTrack, streamID, baseURL string) (*directives.TDirective, error) {
+	dir, _, err := buildAudioPlayDirective(s.soundCloudTrackQueueItem(tr, baseURL), streamID)
+	return dir, err
 }
 
 // --- Explicit trigger, Refusal / open_search, and Mismatch Detection ---
@@ -967,7 +1078,447 @@ func isGenericMusicQuery(clean string) bool {
 	return generic[clean]
 }
 
+func scTitleKeys(title, artist string) []string {
+	t := normFkCensorText(title)
+	a := normFkCensorText(artist)
+	var keys []string
+	if t != "" {
+		keys = append(keys, t)
+	}
+	if a != "" && t != "" {
+		if rest, ok := strings.CutPrefix(t, a+" "); ok {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				keys = append(keys, rest)
+			}
+		} else {
+			keys = append(keys, a+" "+t)
+		}
+	}
+	return keys
+}
+
+func (n *Native) markSCTrackSeenLocked(item playableQueueItem) {
+	if n.scSeenIDs == nil {
+		n.scSeenIDs = map[string]bool{}
+	}
+	if n.scSeenTitles == nil {
+		n.scSeenTitles = map[string]bool{}
+	}
+	if item.TrackID != "" {
+		n.scSeenIDs[item.TrackID] = true
+	}
+	for _, k := range scTitleKeys(item.Title, item.Subtitle) {
+		n.scSeenTitles[k] = true
+	}
+}
+
+func (n *Native) isSCTrackSeenLocked(id, title, artist string) bool {
+	if id != "" && n.scSeenIDs[id] {
+		return true
+	}
+	for _, k := range scTitleKeys(title, artist) {
+		if n.scSeenTitles[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Native) enqueueUnseenSCRelatedLocked(tracks []SoundCloudTrack, baseURL string) int {
+	if n.SoundCloud == nil {
+		return 0
+	}
+	added := 0
+	for _, tr := range tracks {
+		if tr.ID == "" || n.isSCTrackSeenLocked(tr.ID, tr.Title, tr.Artist) {
+			continue
+		}
+		item := n.SoundCloud.soundCloudTrackQueueItem(tr, baseURL)
+		n.markSCTrackSeenLocked(item)
+		n.audioQueue = append(n.audioQueue, item)
+		added++
+	}
+	return added
+}
+
+func (n *Native) popUnseenSCFallbackLocked() (playableQueueItem, bool) {
+	for i, item := range n.scFallbackQueue {
+		if item.TrackID != "" && n.scSeenIDs[item.TrackID] {
+			continue
+		}
+		n.scFallbackQueue = n.scFallbackQueue[i+1:]
+		n.markSCTrackSeenLocked(item)
+		n.audioQueue = append(n.audioQueue, item)
+		return item, true
+	}
+	n.scFallbackQueue = nil
+	return playableQueueItem{}, false
+}
+
+func (n *Native) promoteSCPreparedLocked() {
+	prep := n.scPreparedNext
+	if prep.NextStreamID == "" || prep.Gen != n.scSessionGen {
+		n.scPreparedNext = scPreparedTransition{}
+		return
+	}
+	if prep.NextIndex >= 0 && prep.NextIndex < len(n.audioQueue) {
+		n.audioQueueIndex = prep.NextIndex
+	}
+	n.markSCTrackSeenLocked(prep.NextItem)
+	n.audioQueueStreamID = prep.NextStreamID
+	n.scPreparedNext = scPreparedTransition{}
+	n.scFailStreak = 0
+}
+
+func (n *Native) launchSoundCloudPrefetch(gen uint64, baseURL, seedTrackID string) {
+	if n == nil || n.SoundCloud == nil || n.SoundCloud.Disabled() || seedTrackID == "" || n.ctx.Err() != nil {
+		return
+	}
+	n.wg.Go(func() {
+		fetchCtx, cancel := context.WithTimeout(n.ctx, soundCloudRelatedTimeout)
+		defer cancel()
+		tracks, err := n.SoundCloud.Related(fetchCtx, seedTrackID)
+		if err != nil {
+			slog.Warn("soundcloud_related_prefetch_failed", "track_id", seedTrackID, "error", err)
+			return
+		}
+		n.mu.Lock()
+		if n.scSessionGen != gen {
+			n.mu.Unlock()
+			return
+		}
+		added := n.enqueueUnseenSCRelatedLocked(tracks, baseURL)
+		queueLen := len(n.audioQueue)
+		n.mu.Unlock()
+		slog.Info("soundcloud_related_prefetched", "seed_track_id", seedTrackID, "added", added, "queue_len", queueLen)
+	})
+}
+
+func (n *Native) nextSoundCloudOrQueueItem(ctx context.Context, expectedStreamID string) (playableQueueItem, string, bool) {
+	return n.advanceOrPrepareSoundCloudNext(ctx, expectedStreamID, true)
+}
+
+func (n *Native) prepareNextSoundCloudOrQueueItem(ctx context.Context, expectedStreamID string) (playableQueueItem, string, bool) {
+	return n.advanceOrPrepareSoundCloudNext(ctx, expectedStreamID, false)
+}
+
+func (n *Native) advanceOrPrepareSoundCloudNext(ctx context.Context, expectedStreamID string, commitImmediately bool) (playableQueueItem, string, bool) {
+	n.mu.Lock()
+	if expectedStreamID == "" {
+		n.mu.Unlock()
+		return playableQueueItem{}, "", false
+	}
+	if n.scPreparedNext.NextStreamID != "" && n.scPreparedNext.Gen == n.scSessionGen {
+		if expectedStreamID == n.scPreparedNext.NextStreamID {
+			n.promoteSCPreparedLocked()
+		} else if expectedStreamID == n.scPreparedNext.ForStreamID && n.audioQueueStreamID == expectedStreamID {
+			item, nextSID := n.scPreparedNext.NextItem, n.scPreparedNext.NextStreamID
+			if commitImmediately {
+				n.promoteSCPreparedLocked()
+			}
+			n.mu.Unlock()
+			return item, nextSID, true
+		}
+	}
+	if expectedStreamID != n.audioQueueStreamID || len(n.audioQueue) == 0 || n.audioQueueIndex < 0 || n.audioQueueIndex >= len(n.audioQueue) {
+		n.mu.Unlock()
+		return playableQueueItem{}, "", false
+	}
+	cur := n.audioQueue[n.audioQueueIndex]
+	if cur.Source != queueSourceSoundCloud && n.scSeedTrackID == "" {
+		if len(n.audioQueue) <= 1 {
+			n.mu.Unlock()
+			return playableQueueItem{}, "", false
+		}
+		nextIdx := (n.audioQueueIndex + 1) % len(n.audioQueue)
+		item := n.audioQueue[nextIdx]
+		streamID := newID()
+		if commitImmediately {
+			n.audioQueueIndex = nextIdx
+			n.audioQueueStreamID = streamID
+			n.scPreparedNext = scPreparedTransition{}
+		} else {
+			n.scPreparedNext = scPreparedTransition{
+				ForStreamID:  expectedStreamID,
+				NextStreamID: streamID,
+				NextIndex:    nextIdx,
+				NextItem:     item,
+				Gen:          n.scSessionGen,
+			}
+		}
+		n.mu.Unlock()
+		return item, streamID, true
+	}
+
+	commitOrStageLocked := func(nextIdx int) (playableQueueItem, string, uint64, string, string, int) {
+		item := n.audioQueue[nextIdx]
+		n.markSCTrackSeenLocked(item)
+		streamID := newID()
+		gen := n.scSessionGen
+		if commitImmediately {
+			n.audioQueueIndex = nextIdx
+			n.audioQueueStreamID = streamID
+			n.scPreparedNext = scPreparedTransition{}
+		} else {
+			n.scPreparedNext = scPreparedTransition{
+				ForStreamID:  expectedStreamID,
+				NextStreamID: streamID,
+				NextIndex:    nextIdx,
+				NextItem:     item,
+				Gen:          gen,
+			}
+		}
+		prefetchID := item.TrackID
+		if prefetchID == "" {
+			prefetchID = n.scSeedTrackID
+		}
+		remaining := len(n.audioQueue) - 1 - nextIdx
+		return item, streamID, gen, n.fkcBaseURL(), prefetchID, remaining
+	}
+
+	if n.audioQueueIndex+1 < len(n.audioQueue) {
+		item, streamID, gen, baseURL, prefetchID, remaining := commitOrStageLocked(n.audioQueueIndex + 1)
+		n.mu.Unlock()
+		if remaining <= 1 {
+			n.launchSoundCloudPrefetch(gen, baseURL, prefetchID)
+		}
+		return item, streamID, true
+	}
+
+	gen := n.scSessionGen
+	currID := cur.TrackID
+	seedID := n.scSeedTrackID
+	baseURL := n.fkcBaseURL()
+	sc := n.SoundCloud
+	n.mu.Unlock()
+
+	if sc != nil && !sc.Disabled() {
+		fetchIDs := make([]string, 0, 2)
+		if currID != "" {
+			fetchIDs = append(fetchIDs, currID)
+		}
+		if seedID != "" && seedID != currID {
+			fetchIDs = append(fetchIDs, seedID)
+		}
+		for _, fid := range fetchIDs {
+			fetchCtx, cancel := context.WithTimeout(ctx, soundCloudRelatedTimeout)
+			tracks, err := sc.Related(fetchCtx, fid)
+			cancel()
+			if err != nil {
+				slog.Warn("soundcloud_related_failed", "track_id", fid, "error", err)
+				continue
+			}
+			n.mu.Lock()
+			if n.scSessionGen != gen || n.audioQueueStreamID != expectedStreamID {
+				n.mu.Unlock()
+				return playableQueueItem{}, "", false
+			}
+			if n.scPreparedNext.ForStreamID == expectedStreamID && n.scPreparedNext.NextStreamID != "" && n.scPreparedNext.Gen == gen {
+				item, nextSID := n.scPreparedNext.NextItem, n.scPreparedNext.NextStreamID
+				if commitImmediately {
+					n.promoteSCPreparedLocked()
+				}
+				n.mu.Unlock()
+				return item, nextSID, true
+			}
+			n.enqueueUnseenSCRelatedLocked(tracks, baseURL)
+			if n.audioQueueIndex+1 < len(n.audioQueue) {
+				item, streamID, _, _, _, _ := commitOrStageLocked(n.audioQueueIndex + 1)
+				n.mu.Unlock()
+				return item, streamID, true
+			}
+			n.mu.Unlock()
+		}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.scSessionGen != gen || n.audioQueueStreamID != expectedStreamID {
+		return playableQueueItem{}, "", false
+	}
+	if n.scPreparedNext.ForStreamID == expectedStreamID && n.scPreparedNext.NextStreamID != "" && n.scPreparedNext.Gen == gen {
+		item, nextSID := n.scPreparedNext.NextItem, n.scPreparedNext.NextStreamID
+		if commitImmediately {
+			n.promoteSCPreparedLocked()
+		}
+		return item, nextSID, true
+	}
+	if _, ok := n.popUnseenSCFallbackLocked(); ok {
+		item, streamID, _, _, _, _ := commitOrStageLocked(len(n.audioQueue) - 1)
+		return item, streamID, true
+	}
+	return playableQueueItem{}, "", false
+}
+
+func readEventPayloadMap(evt *common.TEvent) map[string]any {
+	if evt == nil {
+		return nil
+	}
+	if p := evt.GetPayload(); p != nil {
+		return p.AsMap()
+	}
+	if raw := evt.GetPayloadRaw(); len(raw) > 0 {
+		var m map[string]any
+		if json.Unmarshal(raw, &m) == nil {
+			return m
+		}
+	}
+	return nil
+}
+
+func (n *Native) maybeHandleSoundCloudCallback(e *client.TClientMessage_TEvent, req *request.TAliceRequestProto) bool {
+	if n == nil || req == nil || e == nil {
+		return false
+	}
+	evt := req.GetRequest().GetEvent()
+	if evt == nil || evt.GetType() != common.EEventType_server_action {
+		return false
+	}
+	name := evt.GetName()
+	if name != scCallbackStarted && name != scCallbackNext && name != scCallbackFinished && name != scCallbackStopped && name != scCallbackFailed {
+		return false
+	}
+	id := e.GetHeader().GetMessageId()
+	if id == "" {
+		return true
+	}
+	payload := readEventPayloadMap(evt)
+	cbStreamID, _ := payload["stream_id"].(string)
+	cbTrackID, _ := payload["track_id"].(string)
+	playerState := nativePlaybackState(req)
+
+	pctx, cancel := context.WithTimeout(n.ctx, 15*time.Second)
+	p := &nativeRequest{
+		id:      id,
+		request: proto.Clone(req).(*request.TAliceRequestProto),
+		header:  proto.Clone(e.GetHeader()).(*header.TEventHeader),
+		ctx:     pctx,
+		cancel:  cancel,
+		isText:  true,
+		local:  true,
+		route:  "playback",
+	}
+	n.mu.Lock()
+	if n.requests[id] != nil {
+		n.mu.Unlock()
+		cancel()
+		return true
+	}
+	n.requests[id] = p
+	n.mu.Unlock()
+	n.wg.Go(func() {
+		n.handleSoundCloudCallback(p, name, cbStreamID, cbTrackID, playerState)
+	})
+	return true
+}
+
+func scStoppedMeansPausedOrActive(playerState string) bool {
+	switch strings.ToLower(strings.TrimSpace(playerState)) {
+	case "paused", "playing", "buffering":
+		return true
+	default:
+		return false
+	}
+}
+
+func (n *Native) handleSoundCloudCallback(p *nativeRequest, name, cbStreamID, cbTrackID string, playerState sound.PlaybackState) {
+	defer func() {
+		n.mu.Lock()
+		if n.requests[p.id] == p {
+			delete(n.requests, p.id)
+		}
+		n.mu.Unlock()
+		p.cancel()
+	}()
+	if p.ctx.Err() != nil {
+		return
+	}
+
+	if name == scCallbackStarted {
+		n.mu.Lock()
+		if n.SoundCloud != nil && !n.SoundCloud.Disabled() {
+			if n.scPreparedNext.NextStreamID != "" && cbStreamID == n.scPreparedNext.NextStreamID && n.scPreparedNext.Gen == n.scSessionGen {
+				n.promoteSCPreparedLocked()
+			} else if cbStreamID != "" && cbStreamID == n.audioQueueStreamID {
+				n.scFailStreak = 0
+			}
+		}
+		activeStream := n.audioQueueStreamID
+		n.mu.Unlock()
+		slog.Info("soundcloud_callback_started", "request", requestTag(p.id), "cb_stream", requestTag(cbStreamID), "active_stream", requestTag(activeStream), "track_id", cbTrackID, "player_state", playerState.PlayerState)
+		_ = n.reply(p, "")
+		return
+	}
+
+	if name != scCallbackNext {
+		pausedOrActive := name == scCallbackStopped && scStoppedMeansPausedOrActive(playerState.PlayerState)
+		n.mu.Lock()
+		matchesActive := cbStreamID != "" && (cbStreamID == n.audioQueueStreamID || (n.scPreparedNext.NextStreamID != "" && cbStreamID == n.scPreparedNext.NextStreamID && n.scPreparedNext.Gen == n.scSessionGen))
+		if n.SoundCloud != nil && !n.SoundCloud.Disabled() && matchesActive && !pausedOrActive {
+			if name == scCallbackFinished || name == scCallbackStopped {
+				n.scFailStreak = 0
+			} else if name == scCallbackFailed {
+				n.scFailStreak++
+			}
+		}
+		failStreak := n.scFailStreak
+		n.mu.Unlock()
+		slog.Info("soundcloud_callback_telemetry", "request", requestTag(p.id), "event", name, "player_state", playerState.PlayerState, "cb_stream", requestTag(cbStreamID), "track_id", cbTrackID, "fail_streak", failStreak)
+		_ = n.reply(p, "")
+		return
+	}
+
+	n.mu.Lock()
+	scDisabled := n.SoundCloud == nil || n.SoundCloud.Disabled()
+	activeStream := n.audioQueueStreamID
+	prepared := n.scPreparedNext
+	validStream := cbStreamID != "" && (cbStreamID == activeStream || (prepared.NextStreamID != "" && cbStreamID == prepared.NextStreamID && prepared.Gen == n.scSessionGen))
+	playerTakenOver := playerState.StreamID != "" && playerState.StreamID != cbStreamID && !(prepared.NextStreamID == cbStreamID && playerState.StreamID == prepared.ForStreamID && prepared.Gen == n.scSessionGen)
+	failStreak := n.scFailStreak
+	n.mu.Unlock()
+
+	if scDisabled || !validStream || playerTakenOver {
+		slog.Info("soundcloud_callback_ignored", "request", requestTag(p.id), "event", name, "player_state", playerState.PlayerState, "cb_stream", requestTag(cbStreamID), "active_stream", requestTag(activeStream), "player_stream", requestTag(playerState.StreamID), "track_id", cbTrackID)
+		_ = n.reply(p, "")
+		return
+	}
+	if failStreak > soundCloudMaxFailStreak {
+		slog.Warn("soundcloud_callback_fail_limit", "request", requestTag(p.id), "track_id", cbTrackID, "fail_streak", failStreak)
+		_ = n.reply(p, "")
+		return
+	}
+
+	item, newStreamID, ok := n.prepareNextSoundCloudOrQueueItem(p.ctx, cbStreamID)
+	if !ok {
+		slog.Info("soundcloud_callback_queue_exhausted", "request", requestTag(p.id), "event", name, "player_state", playerState.PlayerState, "track_id", cbTrackID)
+		n.endSoundCloudSession()
+		_ = n.reply(p, "")
+		return
+	}
+	if err := n.prepareQueueItemPlayback(p, item, newStreamID); err != nil {
+		slog.Warn("soundcloud_callback_prepare_failed", "request", requestTag(p.id), "error", err)
+		_ = n.reply(p, "")
+		return
+	}
+	if err := n.reply(p, ""); err != nil {
+		slog.Warn("soundcloud_callback_reply_failed", "request", requestTag(p.id), "error", err)
+		return
+	}
+	slog.Info("soundcloud_next_prepared", "request", requestTag(p.id), "trigger", name, "player_state", playerState.PlayerState, "cb_stream", requestTag(cbStreamID), "next_stream", requestTag(newStreamID), "prev_track_id", cbTrackID, "next_track_id", item.TrackID, "title", item.Title)
+}
+
+func (n *Native) endSoundCloudSession() {
+	n.mu.Lock()
+	n.audioQueueStreamID = ""
+	n.scPreparedNext = scPreparedTransition{}
+	n.scSessionGen++
+	n.mu.Unlock()
+}
+
 func (n *Native) startSoundCloudPlayback(p *nativeRequest, tracks []SoundCloudTrack, baseURL, reason string) {
+	if len(tracks) == 0 {
+		return
+	}
 	n.mu.Lock()
 	if p.canceled || p.ctx.Err() != nil {
 		n.mu.Unlock()
@@ -982,19 +1533,23 @@ func (n *Native) startSoundCloudPlayback(p *nativeRequest, tracks []SoundCloudTr
 	}
 	first := tracks[0]
 	streamID := newID()
-	var queue []playableQueueItem
-	for _, tr := range tracks {
-		queue = append(queue, playableQueueItem{
-			URL:      n.SoundCloud.LocalTrackURL(baseURL, tr),
-			Title:    tr.Title,
-			Subtitle: tr.Artist,
-			Artwork:  tr.ArtworkURL,
-			Format:   fkCensorAudioFormatMP3,
-		})
+	firstItem := n.SoundCloud.soundCloudTrackQueueItem(first, baseURL)
+	var fallback []playableQueueItem
+	for _, tr := range tracks[1:] {
+		fallback = append(fallback, n.SoundCloud.soundCloudTrackQueueItem(tr, baseURL))
 	}
-	n.audioQueue = queue
+	n.audioQueue = []playableQueueItem{firstItem}
 	n.audioQueueIndex = 0
 	n.audioQueueStreamID = streamID
+	n.scFallbackQueue = fallback
+	n.scSessionGen++
+	gen := n.scSessionGen
+	n.scSeedTrackID = first.ID
+	n.scSeenIDs = map[string]bool{}
+	n.scSeenTitles = map[string]bool{}
+	n.markSCTrackSeenLocked(firstItem)
+	n.scFailStreak = 0
+	n.scPreparedNext = scPreparedTransition{}
 	n.mu.Unlock()
 
 	dir, err := n.SoundCloud.MakeAudioPlayDirective(first, streamID, baseURL)
@@ -1016,13 +1571,16 @@ func (n *Native) startSoundCloudPlayback(p *nativeRequest, tracks []SoundCloudTr
 	}
 	p.soundRequest = &req
 	p.soundDirective = dir
+	p.soundExtraDirectives = []*soundDirective{makeSoundCloudNextDirective(streamID, first.ID)}
 	n.mu.Unlock()
 
 	_ = n.sendCancel(p.ctx, p.id)
 	if err := n.reply(p, ""); err != nil {
 		slog.Warn("native_reply_failed", "request", requestTag(p.id))
+		return
 	}
-	slog.Info("soundcloud_playback", "request", requestTag(p.id), "reason", reason, "track_id", first.ID, "title", first.DisplayTitle(), "queue_len", len(tracks))
+	n.launchSoundCloudPrefetch(gen, baseURL, first.ID)
+	slog.Info("soundcloud_playback", "request", requestTag(p.id), "reason", reason, "track_id", first.ID, "title", first.DisplayTitle(), "fallback_len", len(fallback))
 }
 
 func (n *Native) maybePlaySoundCloudExplicit(p *nativeRequest, text string) bool {

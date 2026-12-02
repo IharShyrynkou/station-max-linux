@@ -74,6 +74,24 @@ func newMockSoundCloudServer(t *testing.T) (*httptest.Server, *SoundCloudClient)
 						},
 					},
 				})
+			} else if strings.Contains(q, "сид") || strings.Contains(q, "рекоменд") {
+				items = append(items, map[string]any{
+					"id":                  int64(7770001),
+					"title":               "Сид — Начало",
+					"duration":            int64(210000),
+					"playback_count":      int64(100000),
+					"track_authorization": "auth-seed-1",
+					"user":                map[string]any{"username": "Сид"},
+					"media": map[string]any{
+						"transcodings": []any{
+							map[string]any{
+								"url":     srv.URL + "/media/prog/7770001",
+								"snipped": false,
+								"format":  map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"},
+							},
+						},
+					},
+				})
 			} else if strings.Contains(q, "шире") || strings.Contains(q, "центр") || strings.Contains(q, "плюх") {
 				items = append(items, map[string]any{
 					"id":                  int64(1949648051),
@@ -126,6 +144,119 @@ func newMockSoundCloudServer(t *testing.T) (*httptest.Server, *SoundCloudClient)
 		case "/cdn/1949648051/track.mp3":
 			w.Header().Set("Content-Type", "audio/mpeg")
 			http.ServeContent(w, r, "track.mp3", time.Unix(0, 0), strings.NewReader("ID3_CENTR_MP3_STREAM"))
+		case "/tracks/7770001/related":
+			if r.URL.Query().Get("client_id") != "testclientid1234567890" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"collection": []any{
+					map[string]any{
+						"id":       int64(7770001),
+						"title":    "Сид — Начало",
+						"duration": int64(210000),
+						"user":     map[string]any{"username": "Сид"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770001", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770002),
+						"title":    "Encrypted Only Track",
+						"duration": int64(195000),
+						"user":     map[string]any{"username": "DRMUser"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/cbc/7770002", "snipped": false, "format": map[string]any{"protocol": "cbc-encrypted-hls", "mime_type": `audio/mp4; codecs="mp4a.40.2"`}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770003),
+						"title":    "Snipped Preview",
+						"duration": int64(15000),
+						"user":     map[string]any{"username": "PreviewUser"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770003", "snipped": true, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770004),
+						"title":    "Сид - Начало",
+						"duration": int64(210000),
+						"user":     map[string]any{"username": "Reuploader"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770004", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770005),
+						"title":    "Второй Трек",
+						"duration": int64(185000),
+						"user":     map[string]any{"username": "Артист Б"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770005", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770006),
+						"title":    "Третий Трек",
+						"duration": int64(202000),
+						"user":     map[string]any{"username": "Артист В"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/hls/7770006", "snipped": false, "format": map[string]any{"protocol": "hls", "mime_type": `audio/mp4; codecs="mp4a.40.2"`}},
+						}},
+					},
+				},
+			})
+		case "/tracks/7770006/related":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"collection": []any{
+					map[string]any{
+						"id":       int64(7770001),
+						"title":    "Сид — Начало",
+						"duration": int64(210000),
+						"user":     map[string]any{"username": "Сид"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770001", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770007),
+						"title":    "Четвертый Трек",
+						"duration": int64(199000),
+						"user":     map[string]any{"username": "Артист Г"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770007", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770008),
+						"title":    "Пятый Трек",
+						"duration": int64(175000),
+						"user":     map[string]any{"username": "Артист Д"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770008", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(7770009),
+						"title":    "Шестой Трек",
+						"duration": int64(180000),
+						"user":     map[string]any{"username": "Артист Е"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/7770009", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+					map[string]any{
+						"id":       int64(777010),
+						"title":    "Седьмой Трек",
+						"duration": int64(182000),
+						"user":     map[string]any{"username": "Артист Ж"},
+						"media": map[string]any{"transcodings": []any{
+							map[string]any{"url": srv.URL + "/media/prog/777010", "snipped": false, "format": map[string]any{"protocol": "progressive", "mime_type": "audio/mpeg"}},
+						}},
+					},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -559,5 +690,368 @@ func TestSoundCloudOpenSearchRefusalAndFkCensorPriority(t *testing.T) {
 	badCfg := SoundCloudConfig{RequestTimeoutMS: 200000}
 	if err := badCfg.Validate(); err == nil {
 		t.Fatal("expected SoundCloudConfig.Validate error for out-of-range timeout")
+	}
+}
+
+func TestSoundCloudRelatedFilteringAndCallbacksDirective(t *testing.T) {
+	_, sc := newMockSoundCloudServer(t)
+
+	related, err := sc.Related(context.Background(), "7770001")
+	if err != nil {
+		t.Fatalf("Related failed: %v", err)
+	}
+	if len(related) != 3 {
+		t.Fatalf("Related len = %d, want 3 (7770004 duplicate upload, 7770005, 7770006); got %+v", len(related), related)
+	}
+	for _, tr := range related {
+		if tr.ID == "7770001" || tr.ID == "7770002" || tr.ID == "7770003" {
+			t.Fatalf("Related did not filter unplayable/self track %s", tr.ID)
+		}
+	}
+
+	dir, err := sc.MakeAudioPlayDirective(related[1], "sc-stream-1", "http://127.0.0.1:8443")
+	if err != nil {
+		t.Fatalf("MakeAudioPlayDirective failed: %v", err)
+	}
+	m := dir.GetPayload().AsMap()
+	st, _ := m["stream"].(map[string]any)
+	if dur, _ := st["duration_ms"].(float64); dur != float64(related[1].DurationMS) {
+		t.Fatalf("stream.duration_ms = %v, want %d", st["duration_ms"], related[1].DurationMS)
+	}
+	cbs, ok := m["callbacks"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected callbacks in audio_play payload, got %#v", m)
+	}
+	for key, wantName := range map[string]string{
+		"on_started":  scCallbackStarted,
+		"on_finished": scCallbackFinished,
+		"on_stopped":  scCallbackStopped,
+		"on_failed":   scCallbackFailed,
+	} {
+		cb, _ := cbs[key].(map[string]any)
+		if cb["type"] != "server_action" || cb["name"] != wantName || cb["ignore_answer"] != false || cb["is_led_silent"] != true {
+			t.Fatalf("callback %s = %#v, want server_action name=%s ignore_answer=false is_led_silent=true", key, cb, wantName)
+		}
+		pl, _ := cb["payload"].(map[string]any)
+		if pl["stream_id"] != "sc-stream-1" || pl["track_id"] != related[1].ID {
+			t.Fatalf("callback %s payload = %#v, want stream_id=sc-stream-1 track_id=%s", key, pl, related[1].ID)
+		}
+	}
+}
+
+func TestNativeSoundCloudAutoNextAndFailureHandling(t *testing.T) {
+	_, sc := newMockSoundCloudServer(t)
+
+	var mu sync.Mutex
+	var upFrames, downFrames []*wire.Frame
+	up := func(ctx context.Context, k websocket.MessageType, data []byte) error {
+		f := wire.Decode(data, wire.ClientToServer)
+		mu.Lock()
+		upFrames = append(upFrames, &f)
+		mu.Unlock()
+		return nil
+	}
+	down := func(ctx context.Context, k websocket.MessageType, data []byte) error {
+		f := wire.Decode(data, wire.ServerToClient)
+		mu.Lock()
+		downFrames = append(downFrames, &f)
+		mu.Unlock()
+		return nil
+	}
+
+	n := NewNative(context.Background(), up, down, &fakeMusicFallback{})
+	n.FkCensor = NewFkCensorCatalog(FkCensorConfig{Disabled: true})
+	n.FkCensorBaseURL = "http://127.0.0.1:8443"
+	n.SoundCloud = sc
+	defer n.Close()
+
+	takeNextDirectives := func() (urlStr, streamID, trackID, nextActionName, nextStreamID, nextTrackID string, audioCount, nextCount int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, df := range downFrames {
+			if ar := df.Server.GetEvent().GetAliceResponse(); ar != nil {
+				for _, d := range ar.GetResponse().GetDirectives() {
+					if d.GetName() == "audio_play" {
+						audioCount++
+						m := d.GetPayload().AsMap()
+						st, _ := m["stream"].(map[string]any)
+						urlStr, _ = st["url"].(string)
+						streamID, _ = st["id"].(string)
+						if cbs, ok := m["callbacks"].(map[string]any); ok {
+							if fin, ok := cbs["on_finished"].(map[string]any); ok {
+								if pl, ok := fin["payload"].(map[string]any); ok {
+									trackID, _ = pl["track_id"].(string)
+								}
+							}
+						}
+					} else if d.GetType() == "server_action" && d.GetName() == scCallbackNext {
+						nextCount++
+						nextActionName = d.GetName()
+						if d.GetIgnoreAnswer() || !d.GetIsLedSilent() {
+							t.Fatalf("sc_next directive flags ignore_answer=%v is_led_silent=%v, want false/true", d.GetIgnoreAnswer(), d.GetIsLedSilent())
+						}
+						m := d.GetPayload().AsMap()
+						nextStreamID, _ = m["stream_id"].(string)
+						nextTrackID, _ = m["track_id"].(string)
+					}
+				}
+			}
+		}
+		downFrames = nil
+		return urlStr, streamID, trackID, nextActionName, nextStreamID, nextTrackID, audioCount, nextCount
+	}
+	takeNextAudioPlay := func() (urlStr, streamID, trackID string, count int) {
+		u, s, tid, _, ns, _, c, nc := takeNextDirectives()
+		if c > 0 && (nc != c || ns != s) {
+			t.Fatalf("expected %d matching sc_next directives (s=%q), got nc=%d ns=%q", c, s, nc, ns)
+		}
+		return u, s, tid, c
+	}
+
+	sendServerActionWithState := func(msgID, actionName, cbStreamID, cbTrackID, playerStreamID string, playerStateEnum *device.TDeviceState_TAudioPlayer_TPlayerState, rawPayload bool) {
+		evt := &common.TEvent{
+			Type: common.EEventType_server_action.Enum(),
+			Name: new(actionName),
+		}
+		if cbStreamID != "" || cbTrackID != "" {
+			if rawPayload {
+				raw, _ := json.Marshal(map[string]any{"stream_id": cbStreamID, "track_id": cbTrackID})
+				evt.PayloadType = &common.TEvent_PayloadRaw{PayloadRaw: raw}
+			} else {
+				st, _ := structpb.NewStruct(map[string]any{"stream_id": cbStreamID, "track_id": cbTrackID})
+				evt.PayloadType = &common.TEvent_Payload{Payload: st}
+			}
+		}
+		var devState *device.TDeviceState
+		if playerStreamID != "" || playerStateEnum != nil {
+			ap := &device.TDeviceState_TAudioPlayer{PlayerState: playerStateEnum}
+			if playerStreamID != "" {
+				ap.CurrentlyPlaying = &device.TDeviceState_TAudioPlayer_TCurrentlyPlaying{StreamId: new(playerStreamID)}
+			}
+			devState = &device.TDeviceState{AudioPlayer: ap}
+		}
+		msg := &client.TClientMessage{
+			Message: &client.TClientMessage_Event{
+				Event: &client.TClientMessage_TEvent{
+					Header: &header.TEventHeader{MessageId: msgID},
+					Event: &client.TClientMessage_TEvent_TextInput{
+						TextInput: &request.TAliceRequestProto{
+							Header: &request.TAliceRequestProto_THeader{RequestId: new(msgID)},
+							Request: &request.TAliceRequestProto_TRequest{
+								DeviceStateType: &request.TAliceRequestProto_TRequest_DeviceState{DeviceState: devState},
+								Event:           evt,
+							},
+						},
+					},
+				},
+			},
+		}
+		b, _ := (wire.Frame{Client: msg, Prefix: []byte("AAPI")}).Marshal()
+		if err := n.Client(context.Background(), websocket.MessageBinary, b); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(45 * time.Millisecond)
+	}
+	sendServerAction := func(msgID, actionName, cbStreamID, cbTrackID, playerStreamID string, rawPayload bool) {
+		var st *device.TDeviceState_TAudioPlayer_TPlayerState
+		if playerStreamID != "" {
+			st = device.TDeviceState_TAudioPlayer_Playing.Enum()
+		}
+		sendServerActionWithState(msgID, actionName, cbStreamID, cbTrackID, playerStreamID, st, rawPayload)
+	}
+
+	// 1. Start SoundCloud playback for seed 7770001; response carries [audio_play, sc_next].
+	startMsg := &client.TClientMessage{
+		Message: &client.TClientMessage_Event{
+			Event: &client.TClientMessage_TEvent{
+				Header: &header.TEventHeader{MessageId: "req-sc-seed", StreamId: new(int64(31))},
+				Event: &client.TClientMessage_TEvent_TextInput{
+					TextInput: &request.TAliceRequestProto{
+						Header: &request.TAliceRequestProto_THeader{RequestId: new("req-sc-seed")},
+						Request: &request.TAliceRequestProto_TRequest{
+							Event: &common.TEvent{Type: common.EEventType_text_input.Enum(), Text: new("включи на саундклауде сид начало")},
+						},
+					},
+				},
+			},
+		},
+	}
+	bStart, _ := (wire.Frame{Client: startMsg, Prefix: []byte("AAPI")}).Marshal()
+	if err := n.Client(context.Background(), websocket.MessageBinary, bStart); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	u1, s1, tid1, c1 := takeNextAudioPlay()
+	if c1 != 1 || u1 != "http://127.0.0.1:8443/sc-audio/7770001.mp3" || tid1 != "7770001" {
+		t.Fatalf("seed start got count=%d url=%q track_id=%q", c1, u1, tid1)
+	}
+	mu.Lock()
+	upFrames = nil
+	mu.Unlock()
+
+	// 2a. Firmware callbacks (on_stopped Paused / Stopped / on_finished) are telemetry-only and emit 0 audio_play directives.
+	sendServerActionWithState("cb-pause-1", scCallbackStopped, s1, "7770001", s1, device.TDeviceState_TAudioPlayer_Paused.Enum(), false)
+	if _, _, _, cPause := takeNextAudioPlay(); cPause != 0 {
+		t.Fatalf("paused on_stopped produced %d audio_play directives, want 0", cPause)
+	}
+	sendServerActionWithState("cb-stop-1", scCallbackStopped, s1, "7770001", s1, device.TDeviceState_TAudioPlayer_Stopped.Enum(), false)
+	if _, _, _, cStop := takeNextAudioPlay(); cStop != 0 {
+		t.Fatalf("stopped on_stopped produced %d audio_play directives, want 0", cStop)
+	}
+
+	// 2b. DirectiveSequencer prefetches sc_next while s1 is Playing; duplicate sc_next(s1) is idempotent.
+	sendServerActionWithState("sc-next-1a", scCallbackNext, s1, "7770001", s1, device.TDeviceState_TAudioPlayer_Playing.Enum(), false)
+	mu.Lock()
+	leakedUp := len(upFrames)
+	mu.Unlock()
+	if leakedUp != 0 {
+		t.Fatalf("sc_next server_action leaked %d frames to upstream cloud, want 0", leakedUp)
+	}
+	u2, s2, tid2, c2 := takeNextAudioPlay()
+	if c2 != 1 || u2 != "http://127.0.0.1:8443/sc-audio/7770005.mp3" || tid2 != "7770005" || s2 == s1 {
+		t.Fatalf("sc_next(s1) prefetch got count=%d url=%q track_id=%q s2=%q", c2, u2, tid2, s2)
+	}
+	sendServerActionWithState("sc-next-1b", scCallbackNext, s1, "7770001", s1, device.TDeviceState_TAudioPlayer_Playing.Enum(), false)
+	u2Dup, s2Dup, tid2Dup, c2Dup := takeNextAudioPlay()
+	if c2Dup != 1 || u2Dup != u2 || s2Dup != s2 || tid2Dup != tid2 {
+		t.Fatalf("duplicate sc_next(s1) skipped track: got (%q,%q,%q), want (%q,%q,%q)", u2Dup, s2Dup, tid2Dup, u2, s2, tid2)
+	}
+
+	// 2c. Voice "дальше" while s1 is still Playing reuses the prefetched track (7770005) cleanly.
+	nextVoiceMsg := &client.TClientMessage{
+		Message: &client.TClientMessage_Event{
+			Event: &client.TClientMessage_TEvent{
+				Header: &header.TEventHeader{MessageId: "req-voice-next", StreamId: new(int64(33))},
+				Event: &client.TClientMessage_TEvent_TextInput{
+					TextInput: &request.TAliceRequestProto{
+						Header: &request.TAliceRequestProto_THeader{RequestId: new("req-voice-next")},
+						Request: &request.TAliceRequestProto_TRequest{
+							DeviceStateType: &request.TAliceRequestProto_TRequest_DeviceState{
+								DeviceState: &device.TDeviceState{
+									AudioPlayer: &device.TDeviceState_TAudioPlayer{
+										PlayerState:      device.TDeviceState_TAudioPlayer_Playing.Enum(),
+										CurrentlyPlaying: &device.TDeviceState_TAudioPlayer_TCurrentlyPlaying{StreamId: new(s1)},
+									},
+								},
+							},
+							Event: &common.TEvent{Type: common.EEventType_text_input.Enum(), Text: new("дальше")},
+						},
+					},
+				},
+			},
+		},
+	}
+	bNextVoice, _ := (wire.Frame{Client: nextVoiceMsg, Prefix: []byte("AAPI")}).Marshal()
+	if err := n.Client(context.Background(), websocket.MessageBinary, bNextVoice); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(45 * time.Millisecond)
+	u2Voice, s2Voice, tid2Voice, c2Voice := takeNextAudioPlay()
+	if c2Voice != 1 || u2Voice != u2 || s2Voice != s2 || tid2Voice != "7770005" {
+		t.Fatalf("voice next while prefetched got count=%d url=%q s=%q tid=%q, want (%q,%q,7770005)", c2Voice, u2Voice, s2Voice, tid2Voice, u2, s2)
+	}
+	mu.Lock()
+	upFrames = nil
+	mu.Unlock()
+
+	// 3. Stale stream_id sc_next must be ignored without starting another track.
+	sendServerAction("sc-next-stale-1", scCallbackNext, s1, "7770001", "", false)
+	if _, _, _, cStale := takeNextAudioPlay(); cStale != 0 {
+		t.Fatalf("stale sc_next produced %d audio_play directives, want 0", cStale)
+	}
+
+	// 4. sc_next when device reports a different active stream must NOT hijack playback.
+	sendServerAction("sc-next-hijack-1", scCallbackNext, s2, "7770005", "yandex-other-stream", false)
+	if _, _, _, cHijack := takeNextAudioPlay(); cHijack != 0 {
+		t.Fatalf("taken-over player sc_next produced %d audio_play directives, want 0", cHijack)
+	}
+
+	// 5. sc_next (PayloadRaw JSON path) prepares 7770006.m4a (s3) while s2 is Playing; on_started(s3) promotes s3.
+	sendServerAction("sc-next-2", scCallbackNext, s2, "7770005", s2, true)
+	u3, s3, tid3, c3 := takeNextAudioPlay()
+	if c3 != 1 || u3 != "http://127.0.0.1:8443/sc-audio/7770006.m4a" || tid3 != "7770006" {
+		t.Fatalf("sc_next(s2) got count=%d url=%q track_id=%q", c3, u3, tid3)
+	}
+	sendServerAction("cb-started-3", scCallbackStarted, s3, "7770006", s3, false)
+	if _, _, _, cStarted := takeNextAudioPlay(); cStarted != 0 {
+		t.Fatalf("on_started produced %d audio_play directives, want 0", cStarted)
+	}
+
+	// 6. sc_next on last prefetched item fetches /tracks/7770006/related, deduplicates 7770001 loop, prepares 7770007.
+	sendServerAction("sc-next-3", scCallbackNext, s3, "7770006", s3, false)
+	u4, s4, tid4, c4 := takeNextAudioPlay()
+	if c4 != 1 || u4 != "http://127.0.0.1:8443/sc-audio/7770007.mp3" || tid4 != "7770007" {
+		t.Fatalf("second-hop related got count=%d url=%q track_id=%q", c4, u4, tid4)
+	}
+	sendServerAction("cb-started-4", scCallbackStarted, s4, "7770007", s4, false)
+
+	// 7. Fail streak (>3 consecutive on_failed telemetry) stops subsequent sc_next from advancing.
+	for i := 0; i < 4; i++ {
+		sendServerAction("cb-fail-streak-"+string(rune('a'+i)), scCallbackFailed, s4, tid4, s4, false)
+	}
+	sendServerAction("sc-next-fail-stop", scCallbackNext, s4, tid4, s4, false)
+	if _, _, _, cntStop := takeNextAudioPlay(); cntStop != 0 {
+		t.Fatalf("expected sc_next after 4 on_failed events to stop advancing, got %d directives", cntStop)
+	}
+
+	// 8. Unrelated server_action (e.g. @@mm_stack_engine_get_next) still passes to upstream unchanged.
+	mu.Lock()
+	upFrames = nil
+	mu.Unlock()
+	sendServerAction("cb-yandex-stack", "@@mm_stack_engine_get_next", "", "", "", false)
+	mu.Lock()
+	yandexUp := len(upFrames)
+	mu.Unlock()
+	if yandexUp != 1 {
+		t.Fatalf("expected @@mm_stack_engine_get_next to forward upstream once, got %d", yandexUp)
+	}
+
+	// 9. Cloud clear_queue (e.g. user said "стоп") clears active SoundCloud session so subsequent sc_next does not advance.
+	n.mu.Lock()
+	n.audioQueueStreamID = "stop-test-stream"
+	n.scFailStreak = 0
+	n.mu.Unlock()
+	stopReqMsg := &client.TClientMessage{
+		Message: &client.TClientMessage_Event{
+			Event: &client.TClientMessage_TEvent{
+				Header: &header.TEventHeader{MessageId: "req-stop-1", StreamId: new(int64(32))},
+				Event: &client.TClientMessage_TEvent_TextInput{
+					TextInput: &request.TAliceRequestProto{
+						Header: &request.TAliceRequestProto_THeader{RequestId: new("req-stop-1")},
+						Request: &request.TAliceRequestProto_TRequest{
+							Event: &common.TEvent{Type: common.EEventType_text_input.Enum(), Text: new("стоп")},
+						},
+					},
+				},
+			},
+		},
+	}
+	bStopReq, _ := (wire.Frame{Client: stopReqMsg, Prefix: []byte("AAPI")}).Marshal()
+	if err := n.Client(context.Background(), websocket.MessageBinary, bStopReq); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	srvMsg := &server.TServerMessage{
+		Message: &server.TServerMessage_Event{
+			Event: &server.TServerMessage_TEvent{
+				Header: &header.TEventHeader{MessageId: "srv-stop-1", RefMessageId: "req-stop-1"},
+				Event: &server.TServerMessage_TEvent_AliceResponse{
+					AliceResponse: &response.TAliceResponseProto{
+						Response: &response.TAliceResponseProto_TResponse{
+							Directives: []*directives.TDirective{{Type: "client_action", Name: "clear_queue"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	bSrv, _ := (wire.Frame{Server: srvMsg, Prefix: []byte("AAPI")}).Marshal()
+	if err := n.Server(context.Background(), websocket.MessageBinary, bSrv); err != nil {
+		t.Fatal(err)
+	}
+	sendServerActionWithState("cb-after-clear", scCallbackNext, "stop-test-stream", tid4, "", device.TDeviceState_TAudioPlayer_Stopped.Enum(), false)
+	if _, _, _, cAfterStop := takeNextAudioPlay(); cAfterStop != 0 {
+		t.Fatalf("expected clear_queue to suppress later sc_next, got %d audio_play", cAfterStop)
 	}
 }

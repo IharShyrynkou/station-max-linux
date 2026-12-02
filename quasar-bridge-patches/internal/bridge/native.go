@@ -80,6 +80,7 @@ type nativeRequest struct {
 	progressAudioDone               chan struct{}
 	soundRequest                    *sound.Request
 	soundDirective                  *soundDirective
+	soundExtraDirectives            []*soundDirective
 	soundSealed                     bool
 	expires                         *time.Timer
 	rule                            string
@@ -122,9 +123,16 @@ type Native struct {
 	fkcQueue          []FkCensorTrack
 	fkcIndex          int
 	fkcStreamID       string
-	audioQueue        []playableQueueItem
-	audioQueueIndex   int
+	audioQueue         []playableQueueItem
+	audioQueueIndex    int
 	audioQueueStreamID string
+	scFallbackQueue    []playableQueueItem
+	scPreparedNext     scPreparedTransition
+	scSessionGen       uint64
+	scSeedTrackID      string
+	scSeenIDs          map[string]bool
+	scSeenTitles       map[string]bool
+	scFailStreak       int
 }
 
 func NewNative(ctx context.Context, up, down Sender, resolver Resolver) *Native {
@@ -184,7 +192,8 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		}
 		timestamps := stat.GetTimestamps()
 		reported := func(value string) bool { return value != "" && value != "0" }
-		slog.Info("native_playback_status", "request", requestTag(stat.GetRequestMessageId()), "error_class", kind, "playback_reported", reported(timestamps.GetOnSoundPlayerBeginTime()) || reported(timestamps.GetOnPlayerBegin()), "finished_reported", reported(timestamps.GetOnSoundPlayerEndTime()) || reported(timestamps.GetOnPlayerEnd()))
+		finished := reported(timestamps.GetOnSoundPlayerEndTime()) || reported(timestamps.GetOnPlayerEnd())
+		slog.Info("native_playback_status", "request", requestTag(stat.GetRequestMessageId()), "error_class", kind, "playback_reported", reported(timestamps.GetOnSoundPlayerBeginTime()) || reported(timestamps.GetOnPlayerBegin()), "finished_reported", finished)
 	}
 	var req *request.TAliceRequestProto
 	switch f.Kind() {
@@ -195,8 +204,13 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	case "SpeechInput":
 		req = e.GetSpeechInput()
 	}
-	if req != nil && f.Kind() == "TextInput" && strings.TrimSpace(req.GetRequest().GetEvent().GetText()) == "" {
-		return n.up(ctx, k, data)
+	if req != nil && f.Kind() == "TextInput" {
+		if n.maybeHandleSoundCloudCallback(e, req) {
+			return nil
+		}
+		if strings.TrimSpace(req.GetRequest().GetEvent().GetText()) == "" {
+			return n.up(ctx, k, data)
+		}
 	}
 	if req != nil {
 		id := e.GetHeader().GetMessageId()
@@ -740,6 +754,14 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 			slog.Warn("native_approval_not_honored", "request", requestTag(p.id))
 		}
 		if r := e.GetAliceResponse(); r != nil && p.cloud {
+			for _, d := range r.GetResponse().GetDirectives() {
+				if isAudioPlayDirective(d) || isAudioSessionStopDirective(d) {
+					n.audioQueueStreamID = ""
+					n.scPreparedNext = scPreparedTransition{}
+					n.scSessionGen++
+					break
+				}
+			}
 			isSmartHome := isSmartHomeResponse(r)
 			if isSmartHome {
 				// Suppress TV cards/toolbar so com.yandex.tv.alice does not draw a persistent dialog
@@ -1021,11 +1043,30 @@ func (n *Native) sendCancel(ctx context.Context, id string) error {
 	}
 	return n.up(ctx, websocket.MessageBinary, b)
 }
+func (n *Native) takeDirectives(p *nativeRequest) []*soundDirective {
+	dirs := n.takeSound(p)
+	if len(dirs) == 0 || p == nil || len(p.soundExtraDirectives) == 0 {
+		return dirs
+	}
+	out := make([]*soundDirective, 0, len(dirs)+len(p.soundExtraDirectives))
+	out = append(out, dirs...)
+	out = append(out, p.soundExtraDirectives...)
+	p.soundExtraDirectives = nil
+	return out
+}
+
 func (n *Native) reply(p *nativeRequest, text string) error {
 	if p.streaming {
 		return n.finishDeferred(p, text)
 	}
-	requestID := p.request.GetHeader().GetRequestId()
+	requestID := ""
+	dialogID := ""
+	var sequence uint32
+	if p.request != nil {
+		requestID = p.request.GetHeader().GetRequestId()
+		dialogID = p.request.GetHeader().GetDialogId()
+		sequence = p.request.GetHeader().GetSequenceNumber()
+	}
 	if requestID == "" {
 		requestID = p.id
 	}
@@ -1036,7 +1077,7 @@ func (n *Native) reply(p *nativeRequest, text string) error {
 			speechText = "<speaker is_whisper=\"true\"> " + speechText
 		}
 	}
-	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(p.request.GetHeader().GetDialogId()), SequenceNumber: new(p.request.GetHeader().GetSequenceNumber())}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(speechText)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
+	answer := &response.TAliceResponseProto{Header: &response.TAliceResponseProto_THeader{RequestId: new(requestID), ResponseId: new(newID()), DialogId: new(dialogID), SequenceNumber: new(sequence)}, VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(speechText)}, HasVoiceResponse: true}, Response: &response.TAliceResponseProto_TResponse{Cards: []*response.TAliceResponseProto_TResponse_TCard{{Type: "simple_text", Text: new(text), CardId: new(newID())}}}}
 	silentPlayback := n.hasSilentPlayback(p) || text == ""
 	shouldListen := n.ShouldListen && !silentPlayback && reply.ListeningAllowed(p.ctx)
 	if p.route == "smarttube" || p.route == "playback" || p.route == "home" {
@@ -1050,7 +1091,7 @@ func (n *Native) reply(p *nativeRequest, text string) error {
 	if text == "" || p.route == "smarttube" {
 		answer.Response.Cards = nil
 	}
-	answer.Response.Directives = n.takeSound(p)
+	answer.Response.Directives = n.takeDirectives(p)
 	m := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: &header.TEventHeader{MessageId: newID(), RefMessageId: p.id}, Event: &server.TServerMessage_TEvent_AliceResponse{AliceResponse: answer}}}}
 	b, err := (wire.Frame{Server: m, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
