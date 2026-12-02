@@ -160,6 +160,7 @@ station_max/
 │   └── protobuf_userconfig.go          # Чтение/запись protobuf user_config.dat
 └── scripts/
     ├── full_deploy.sh                  # Единый интерактивный мастер-установщик
+    ├── 00_setup_host.sh                # Шаг 0: Подготовка хоста (Debian/Ubuntu + macOS)
     ├── 01_setup_server.sh              # Шаг 1: Настройка Fakequasar Nginx + Dnsmasq
     ├── 02_trigger_downgrade.sh         # Шаг 2: Безопасный даунгрейд до 5000000921
     ├── 03_exploit_root.sh              # Шаг 3: Эксплойт Mali, Root & SSH
@@ -178,6 +179,12 @@ station_max/
 > В репозитории **полностью отсутствуют** любые проприетарные бинарники и приватные ключи:
 > 1. **Официальный образ прошивки `5000000921.zip`:** скачайте самостоятельно из профильных тем сообщества (4PDA, Telegram) и поместите в `/opt/fakequasar/ota/5000000921.zip`.
 > 2. **TLS-сертификаты Fakequasar:** поместите приватный ключ `quasar-all.key` и цепочку `fullchain_with_root.pem` в каталог `certs/` (подробнее см. [certs/README.md](certs/README.md)).
+
+На новом хосте (Debian/Ubuntu) сначала установите зависимости хоста:
+
+```bash
+./scripts/00_setup_host.sh
+```
 
 Запустите мастер-скрипт и следуйте подсказкам:
 

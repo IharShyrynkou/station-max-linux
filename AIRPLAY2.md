@@ -117,7 +117,7 @@ The AirPlay 2 binaries are cross-compiled using the local Android NDK r30 LLVM t
 ### 4.1 Compiling `ya-nqptp`
 
 ```bash
-NDK_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+NDK_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"   # macOS: darwin-x86_64
 CC="${NDK_BIN}/aarch64-linux-android28-clang"
 STRIP="${NDK_BIN}/llvm-strip"
 BUILD_TMP="/tmp/nqptp_build"

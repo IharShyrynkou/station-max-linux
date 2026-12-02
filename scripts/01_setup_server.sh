@@ -17,7 +17,7 @@ echo "=== [Step 01] Setting up Server / Router Fakequasar (IP: ${SERVER_IP}) ===
 # 1. Install prerequisites if running on Debian/Ubuntu
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
-    sudo apt-get install -y nginx dnsmasq curl openssl python3
+    sudo apt-get install -y nginx dnsmasq curl openssl python3 netcat-openbsd iproute2
 fi
 
 # 2. Setup /opt/fakequasar directories and certificates
