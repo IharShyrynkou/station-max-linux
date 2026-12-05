@@ -80,7 +80,12 @@ with open('/opt/quasar-bridge/config.json', 'w') as f:
     if command -v go >/dev/null 2>&1; then
         echo "[*] Building quasar-bridge binary via go build..."
         cd /opt/quasar-bridge
-        go build -o /opt/quasar-bridge/bin/quasar-bridge ./cmd/quasar-bridge
+        # Build as the invoking user (uses ~/.cache/go-build), then move into
+        # root-owned /opt/quasar-bridge/bin — a direct -o there would fail with
+        # EACCES on a fresh Debian host where the bin dir is root:root 755.
+        go build -o /tmp/quasar-bridge.build ./cmd/quasar-bridge
+        sudo mv -f /tmp/quasar-bridge.build /opt/quasar-bridge/bin/quasar-bridge
+        sudo chmod 755 /opt/quasar-bridge/bin/quasar-bridge
     elif [ -f "${BASE_DIR}/binaries/quasar-bridge" ]; then
         echo "[*] Go compiler not found; installing pre-compiled quasar-bridge binary..."
         sudo cp "${BASE_DIR}/binaries/quasar-bridge" /opt/quasar-bridge/bin/quasar-bridge
@@ -155,7 +160,9 @@ fi
 if command -v go >/dev/null 2>&1; then
     echo "[*] Building quasar-bridge binary on remote host..."
     cd /opt/quasar-bridge
-    go build -o /opt/quasar-bridge/bin/quasar-bridge ./cmd/quasar-bridge
+    go build -o /tmp/quasar-bridge.build ./cmd/quasar-bridge
+    sudo mv -f /tmp/quasar-bridge.build /opt/quasar-bridge/bin/quasar-bridge
+    sudo chmod 755 /opt/quasar-bridge/bin/quasar-bridge
 elif [ -f /tmp/station_max_bridge/quasar-bridge ]; then
     echo "[*] Installing pre-compiled quasar-bridge binary..."
     sudo cp /tmp/station_max_bridge/quasar-bridge /opt/quasar-bridge/bin/quasar-bridge

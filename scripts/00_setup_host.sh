@@ -104,6 +104,28 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# git (clones the upstream quasar-bridge repository in 05_deploy_bridge.sh)
+# ---------------------------------------------------------------------------
+if command -v git >/dev/null 2>&1; then
+    ok "git: $(command -v git)"
+elif use_apt; then
+    install_deb git
+else
+    warn "git not found (needed by 05_deploy_bridge.sh to clone quasar-bridge)"
+fi
+
+# ---------------------------------------------------------------------------
+# lsof / fuser (monitor OTA download progress in 02_trigger_downgrade.sh)
+# ---------------------------------------------------------------------------
+if command -v lsof >/dev/null 2>&1 && command -v fuser >/dev/null 2>&1; then
+    ok "lsof / fuser: present"
+elif use_apt; then
+    install_deb lsof psmisc
+else
+    warn "lsof/fuser not found (used to monitor the OTA download in step 02)"
+fi
+
+# ---------------------------------------------------------------------------
 # Go (optional: builds quasar-bridge from source; prebuilt binary fallback exists)
 # ---------------------------------------------------------------------------
 if command -v go >/dev/null 2>&1; then
